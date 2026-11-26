@@ -37,7 +37,7 @@ Run `hydra` in a project folder.
 
 When the agent exits, you return to the home screen. Esc quits.
 
-The hydra on the left shows the selected agent. It is orange with a starburst on its chest for Claude, white with a knot for Codex, and blue with a star for Antigravity. Before you choose an agent, it shows a moving gradient. The hydra needs a terminal at least 105 columns wide. In a narrower terminal, a small wordmark shows instead.
+The hydra on the left shows the selected agent. It is orange with a starburst on its chest for Claude, white with a knot for Codex, and blue with a star for Antigravity. Before you choose an agent, it shows a moving gradient. A terminal 107 columns or wider shows the large hydra. A narrower one, such as an editor panel, shows a small hydra. Below 81 columns, only a wordmark shows.
 
 The drawings are in `assets/hydra-*.txt`. After you change one, run `node tools/emblem.js` to make `src/emblem.js` again. To set the height, add a row count, for example `node tools/emblem.js 18`.
 

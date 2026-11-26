@@ -4,7 +4,7 @@ import { AGENTS, loadConfig, listAccounts } from './profiles.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, loadOf } from './usage.js';
 import { listSessions } from './adapters.js';
-import { EMBLEM } from './emblem.js';
+import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 
 const h = React.createElement;
 
@@ -52,11 +52,14 @@ function Logo() {
 
 const THEME = { claude: '#d97757', codex: '#e5e7eb', agy: '#4285f4' };
 const EMBLEM_W = EMBLEM.none[0].length;
+const SMALL_W = EMBLEM_SMALL.none[0].length;
+const PANEL_MIN = 56; // narrowest useful panel beside the emblem
 
 // The hydra emblem rises row by row on opening, then stays. With no agent chosen it shimmers in the Hydra
 // gradient. With an agent chosen (route or manual pick) it takes that agent's colour and chest logo.
-export function Hydra({ active }) {
-  const art = EMBLEM[active] || EMBLEM.none;
+export function Hydra({ active, small = false }) {
+  const set = small ? EMBLEM_SMALL : EMBLEM;
+  const art = set[active] || set.none;
   const [t, setT] = useState(0);
   useEffect(() => {
     const id = setInterval(() => setT((v) => v + 1), 90);
@@ -77,7 +80,7 @@ export function Hydra({ active }) {
     return h(Text, { key: y }, runs.map((r, i) => h(Text, { key: i, color: r.color }, r.text)));
   });
   const word = 'H  Y  D  R  A';
-  lines.push(h(Text, { key: 'w', bold: true, color: active ? THEME[active] : GRADIENT[t % GRADIENT.length] }, `${' '.repeat((EMBLEM_W - word.length) >> 1)}${word}`));
+  lines.push(h(Text, { key: 'w', bold: true, color: active ? THEME[active] : GRADIENT[t % GRADIENT.length] }, `${' '.repeat(Math.max(0, (art[0].length - word.length) >> 1))}${word}`));
   return h(Box, { flexDirection: 'column', marginRight: 2, flexShrink: 0 }, lines);
 }
 
@@ -118,7 +121,9 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const columns = stdout?.columns || 100;
   // The full hydra needs room. Short or narrow terminals get the small wordmark.
   // The emblem sits left of the panel when there is room. Otherwise the small wordmark goes on top.
-  const big = columns >= EMBLEM_W + 64;
+  // Large emblem in a wide terminal, small one in a narrower one (an editor panel), wordmark below that.
+  const emblemW = columns >= EMBLEM_W + 2 + PANEL_MIN + 8 ? EMBLEM_W : columns >= SMALL_W + 2 + PANEL_MIN ? SMALL_W : 0;
+  const big = emblemW > 0;
   const menuTop = (big ? 3 : LOGO.length) + 2; // first menu item row, below the menu's top border
   const [prompt, setPrompt] = useState('');
   const [override, setOverride] = useState({});
@@ -216,7 +221,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const menu = focus === 'menu' && h(Box, { flexDirection: 'column', alignSelf: 'flex-end', borderStyle: 'round', borderColor: 'gray', paddingX: 1 },
     options(CHIPS[chip]).map((o, i) => h(Text, { key: String(o), inverse: i === menuIdx }, ` ${o ?? 'default'} `)));
 
-  const panelW = columns - 2 - (big ? EMBLEM_W + 2 : 0);
+  const panelW = columns - 2 - (big ? emblemW + 2 : 0);
   const panel = h(Box, { flexDirection: 'column', width: panelW },
     h(Box, { justifyContent: 'space-between' },
       big ? h(Box) : h(Logo),
@@ -244,7 +249,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
           : focus === 'chips' || focus === 'menu' ? '←→ pick · Enter open/choose · Esc back · or click'
           : 'Enter start · Tab or click to change agent/account/model/effort · ↓ sessions · Ctrl+R reset · Esc quit')));
   return h(Box, { paddingX: 1, width: columns },
-    big && h(Hydra, { active: override.agent || route?.agent || null }),
+    big && h(Hydra, { active: override.agent || route?.agent || null, small: emblemW === SMALL_W }),
     panel);
 }
 
