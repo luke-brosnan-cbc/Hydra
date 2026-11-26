@@ -50,31 +50,62 @@ function Logo() {
 }
 
 // Three heads on one body: Claude (left), OpenAI/Codex (middle), Gemini/Antigravity (right).
-export const HYDRA = [
-  '     ✻                 ◎                 ✦',
-  '   ▄▄▄▄▄           ▄▄▄▄▄▄▄           ▄▄▄▄▄',
-  ' ▄▀▀  ● █         █ ●   ● █         █ ●  ▀▀▄',
-  ' ▀▀▀▄▄▄▄▀          ▀▄▄▄▄▄▀          ▀▄▄▄▄▀▀▀',
-  '       ▀█▄            ██            ▄█▀',
-  '         ▀█▄          ██          ▄█▀',
-  '           ▀██▄▄      ██      ▄▄██▀',
-  '              ▀▀██████████████▀▀',
-  '                ▄█▀        ▀█▄',
-  '                   H Y D R A',
+// Drawn as [row, col, text] strokes on the left half. The right half is the mirror image.
+const MIRROR = { '/': '\\', '\\': '/', '(': ')', ')': '(', '<': '>', '>': '<', '`': "'", "'": '`', ',': '.' };
+const HALF = 30;
+const STROKES = [
+  // left head, facing left
+  [1, 6, '/\\  /\\'],
+  [2, 3, "_.'  \\/  `._"],
+  [3, 1, ",'  (●)       `."],
+  [4, 0, '<__,_            \\'],
+  [5, 2, '\\vVv\\    ,      |'],
+  [6, 3, '\\^^/   /       |'],
+  // its neck, curving into the body
+  [7, 9, '/       \\'],
+  [8, 9, '|  )     \\'],
+  [9, 9, '\\  )      `.'],
+  [10, 10, '`.  )      `-.'],
+  [11, 12, "`-._        `-'"],
+  [12, 16, '`-.___________'],
+  // middle head, left half
+  [0, 22, '/\\'],
+  [1, 21, '/  \\__.--'],
+  [2, 20, '|   (●)'],
+  [3, 21, '\\'],
+  [4, 22, '\\  ._vVv'],
+  [5, 23, '\\ \\^^^^'],
+  [7, 26, '|  )'],
+  [8, 26, '| ('],
+  [9, 26, '|  )'],
+  [10, 26, '| ('],
 ];
-const BODY_ROW = 7;
-const headOf = (row, col) => (row >= BODY_ROW ? null : col < 18 ? 'claude' : col < 28 ? 'codex' : 'agy');
+export const HYDRA = (() => {
+  const grid = Array.from({ length: 13 }, () => Array(HALF).fill(' '));
+  for (const [r, c, text] of STROKES) [...text].forEach((ch, i) => ch !== ' ' && (grid[r][c + i] = ch));
+  const art = grid.map((g) => g.join('') + [...g].reverse().map((c) => MIRROR[c] || c).join(''));
+  art[6] = art[6].slice(0, 24) + "'.________.'" + art[6].slice(36); // jaw corners do not mirror
+  return [...art, `${' '.repeat(HALF - 5)}H Y D R A`];
+})();
+
+const BODY_ROW = 12;
+// Heads own rows 0-6; their necks run down to row 11.
+function headOf(row, col) {
+  if (row >= BODY_ROW) return null;
+  const [lo, hi] = row <= 6 ? [20, 39] : [25, 34];
+  return col < lo ? 'claude' : col > hi ? 'agy' : 'codex';
+}
 
 function cellColor(row, col, active) {
   const head = headOf(row, col);
   if (!head) return GRADIENT[col % GRADIENT.length];
   if (head !== active) return '#4b5563';
-  if (head === 'agy') return col < 38 ? '#4285f4' : '#9b72cb'; // Gemini blue to purple
+  if (head === 'agy') return col < 50 ? '#4285f4' : '#9b72cb'; // Gemini blue to purple
   return AGENT_COLOR[head];
 }
 
 // The hydra rises row by row on opening, then the eyes open. After that the selected agent's head blinks now and then.
-function Hydra({ active }) {
+export function Hydra({ active }) {
   const rows = HYDRA.length;
   const [rise, setRise] = useState(0);
   const [blink, setBlink] = useState(true);
@@ -149,7 +180,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const { stdout } = useStdout();
   const columns = stdout?.columns || 100;
   // The full hydra needs room. Short or narrow terminals get the small wordmark.
-  const big = columns >= 90 && (stdout?.rows ?? 40) >= 30;
+  const big = columns >= 110 && (stdout?.rows ?? 40) >= 30;
   const menuTop = (big ? HYDRA.length : LOGO.length) + 2; // first menu item row, below the menu's top border
   const [prompt, setPrompt] = useState('');
   const [override, setOverride] = useState({});
