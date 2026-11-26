@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 import { listSessions, findSession, searchSessions } from '../src/adapters.js';
-import { writeHandoff, launchTarget } from '../src/handoff.js';
+import { writeHandoff } from '../src/handoff.js';
 import { watchSessions } from '../src/watch.js';
-import { addProfile, loadConfig, setProjectProfile, resolveProfileEnv, runWithProfile } from '../src/profiles.js';
+import { AGENTS, addProfile, loadConfig, setProjectProfile, listAccounts } from '../src/profiles.js';
 import { syncSkills } from '../src/skills.js';
 import { runHook, hooksSnippet } from '../src/hooks.js';
+import { resolveTarget } from '../src/route.js';
+import { supervise, requestSwitch, HANDOFF_PROMPT } from '../src/launch.js';
+import { readUsage, loadOf } from '../src/usage.js';
 
 function parseFlags(args) {
   const flags = {};
@@ -33,44 +36,94 @@ function parseFlags(args) {
 }
 
 function help() {
-  console.log(`hydra - cross-agent handoff, history, profiles, and skill sync
+  console.log(`hydra - one front end for Claude Code, Codex and Antigravity, across accounts
 
-Commands:
-  hydra status [--provider claude|codex|agy] [--limit 10]
-  hydra search <query> [--provider claude|codex|agy]
-  hydra handoff [sessionId] [--to claude|codex|agy] [--profile <name>] [--launch]
-  hydra watch [--threshold 70] [--once]
-  hydra profile list
-  hydra profile add <claude|codex> <name>
-  hydra profile use <claude|codex> <name>
-  hydra profile run <claude|codex> [--profile <name>] [-- ...]
+  hydra                                  home screen: prompt, agent/account/model/effort pickers, sessions, usage
+  hydra <claude|codex|agy> [prompt]      start an agent directly [--account a|auto] [--model m] [--effort e]
+  hydra switch <agent|next|fresh|route>  (from inside an agent) hand the task to another agent, account or session
+  hydra accounts                         usage per account
+  hydra status [--provider p] [--limit 10]
+  hydra search <query> [--provider p]
+  hydra handoff [sessionId] [--to agent] [--account a] [--launch]
+  hydra watch [--threshold 70] [--once]  for agents without hooks (Codex, Antigravity)
+  hydra profile list | add <agent> <name> | use <agent> <name>
   hydra sync-skills [--source <dir>] [--force]
-  hydra hooks                      print Claude Code settings for the status line and handoff hooks
-  hydra hook <statusline|prompt|session-start>   (called by Claude Code)`);
+  hydra hooks                            print the Claude Code settings Hydra needs
+  hydra hook <statusline|prompt|session-start|notify>   (called by Claude Code)`);
+}
+
+const override = (flags) => ({
+  ...(flags.account ? { account: flags.account } : {}),
+  ...(flags.model ? { model: flags.model } : {}),
+  ...(flags.effort ? { effort: flags.effort } : {}),
+});
+
+async function home() {
+  const { runHome } = await import('../src/ui.js'); // loads Ink only when needed
+  const cwd = process.cwd();
+  for (;;) {
+    const r = await runHome({ cwd });
+    if (!r) return;
+    if (r.kind === 'new') await supervise(r.target, { cwd, prompt: r.prompt });
+    else if (r.kind === 'resume') await supervise(r.target, { cwd: r.session.cwd || cwd, resume: r.session.id });
+    else if (r.kind === 'handoff') {
+      const dir = r.session.cwd || cwd;
+      writeHandoff(r.session, { repoDir: dir });
+      await supervise(r.target, { cwd: dir, prompt: HANDOFF_PROMPT });
+    }
+  }
 }
 
 async function main() {
   const [cmd, ...rawArgs] = process.argv.slice(2);
-  if (!cmd || cmd === '-h' || cmd === '--help') {
-    help();
+  if (cmd === '-h' || cmd === '--help' || cmd === 'help') return help();
+  if (!cmd) {
+    if (!process.stdout.isTTY || !process.stdin.isTTY) return help();
+    return home();
+  }
+
+  const { flags, rest } = parseFlags(rawArgs);
+  const cwd = process.cwd();
+
+  if (AGENTS.includes(cmd)) {
+    const prompt = rest.join(' ');
+    const target = resolveTarget({ prompt, cwd, override: { agent: cmd, ...override(flags) } });
+    await supervise(target, { cwd, prompt });
     return;
   }
 
-  const { flags, rest, passthrough } = parseFlags(rawArgs);
+  if (cmd === 'switch') {
+    const [what] = rest;
+    const cfg = loadConfig();
+    const req = { ...override(flags) };
+    if (AGENTS.includes(what)) req.agent = what;
+    else if (what === 'next') req.account = 'next';
+    else if (what && what !== 'fresh') {
+      if (!cfg.routes.some((r) => r.name === what)) throw new Error(`"${what}" is not an agent, "next", "fresh" or a route name.`);
+      req.route = what;
+    }
+    requestSwitch(req);
+    console.log('Hydra will end this session and continue from HANDOFF.md. Stop here.');
+    return;
+  }
+
+  if (cmd === 'accounts') {
+    const cfg = loadConfig();
+    for (const agent of AGENTS) {
+      for (const account of listAccounts(agent, cfg)) {
+        const u = readUsage(agent, account, { cfg });
+        const windows = u?.windows?.map((w) => `${w.label} ${Math.round(w.usedPct)}%`).join('  ') || 'no usage data yet';
+        console.log(`${agent.padEnd(7)} ${account.padEnd(12)} load ${String(loadOf(u)).padStart(3)}%  ${windows}`);
+      }
+    }
+    return;
+  }
 
   if (cmd === 'status') {
-    const sessions = listSessions({
-      provider: flags.provider,
-      limit: Number(flags.limit || 10),
-    });
-    if (sessions.length === 0) {
-      console.log('No sessions found.');
-      return;
-    }
+    const sessions = listSessions({ provider: flags.provider, limit: Number(flags.limit || 10) });
+    if (sessions.length === 0) return console.log('No sessions found.');
     for (const s of sessions) {
-      console.log(
-        `${s.provider.padEnd(6)} ${s.id.slice(0, 14).padEnd(15)} ${String(s.pct).padStart(5)}%  ${s.title}`,
-      );
+      console.log(`${s.provider.padEnd(6)} ${s.account.padEnd(10)} ${s.id.slice(0, 14).padEnd(15)} ${String(s.pct).padStart(5)}%  ${s.title}`);
     }
     return;
   }
@@ -79,34 +132,22 @@ async function main() {
     const query = rest.join(' ').trim();
     if (!query) throw new Error('Usage: hydra search <query>');
     const hits = searchSessions(query, { provider: flags.provider, limit: Number(flags.limit || 10) });
-    if (hits.length === 0) {
-      console.log('No matches.');
-      return;
-    }
-    for (const h of hits) {
-      console.log(`[${h.provider}] ${h.id.slice(0, 12)} (${h.role}): ${h.snippet}`);
-    }
+    if (hits.length === 0) return console.log('No matches.');
+    for (const h of hits) console.log(`[${h.provider}] ${h.id.slice(0, 12)} (${h.role}): ${h.snippet}`);
     return;
   }
 
   if (cmd === 'handoff') {
-    const targetId = rest[0];
-    const session = targetId
-      ? findSession(targetId, { provider: flags.provider })
+    const session = rest[0]
+      ? findSession(rest[0], { provider: flags.provider })
       : listSessions({ provider: flags.provider, limit: 1 })[0];
     if (!session) throw new Error('No matching session found.');
-
-    const cwd = flags.cwd || session.cwd || process.cwd();
-    const outPath = writeHandoff(session, { repoDir: cwd, note: flags.note || '' });
+    const dir = flags.cwd || session.cwd || cwd;
+    const outPath = writeHandoff(session, { repoDir: dir, note: flags.note || '' });
     console.log(`Wrote ${outPath} (from ${session.provider}:${session.id})`);
-
     if (flags.launch) {
-      const target = flags.to || session.provider;
-      const env =
-        target === 'claude' || target === 'codex'
-          ? resolveProfileEnv(target, flags.profile, cwd).env
-          : process.env;
-      await launchTarget(target, outPath, { cwd, env });
+      const target = resolveTarget({ cwd: dir, override: { agent: flags.to || session.provider, ...override(flags) } });
+      await supervise(target, { cwd: dir, prompt: HANDOFF_PROMPT });
     }
     return;
   }
@@ -121,54 +162,40 @@ async function main() {
   }
 
   if (cmd === 'profile') {
-    const [sub, provider, name] = rest;
+    const [sub, agent, name] = rest;
     if (sub === 'list') {
-      console.log(JSON.stringify(loadConfig(), null, 2));
+      const cfg = loadConfig();
+      for (const a of AGENTS) console.log(`${a.padEnd(7)} ${listAccounts(a, cfg).join(', ')}`);
       return;
     }
     if (sub === 'add') {
-      if (!provider || !name) throw new Error('Usage: hydra profile add <claude|codex> <name>');
-      const dir = addProfile(provider, name);
-      console.log(`Created ${provider} profile "${name}" at ${dir}`);
-      console.log(`Log in natively with: hydra profile run ${provider} --profile ${name}`);
+      if (!agent || !name) throw new Error('Usage: hydra profile add <claude|codex|agy> <name>');
+      const dir = addProfile(agent, name);
+      console.log(`Created ${agent} account "${name}" at ${dir}`);
+      console.log(`Log in once with: hydra ${agent} --account ${name}`);
       return;
     }
     if (sub === 'use') {
-      if (!provider || !name) throw new Error('Usage: hydra profile use <claude|codex> <name>');
-      setProjectProfile(provider, name, process.cwd());
-      console.log(`Bound ${process.cwd()} to ${provider} profile "${name}".`);
+      if (!agent || !name) throw new Error('Usage: hydra profile use <claude|codex|agy> <name>');
+      setProjectProfile(agent, name, cwd);
+      console.log(`Bound ${cwd} (and its subfolders) to ${agent} account "${name}".`);
       return;
     }
-    if (sub === 'run') {
-      if (!provider) throw new Error('Usage: hydra profile run <claude|codex> [--profile <name>]');
-      const code = await runWithProfile(provider, flags.profile, passthrough,{ cwd: process.cwd() });
-      process.exitCode = code;
-      return;
-    }
-    throw new Error('Usage: hydra profile <list|add|use|run> ...');
-  }
-
-  if (cmd === 'hook') {
-    runHook(rest[0]);
-    return;
-  }
-
-  if (cmd === 'hooks') {
-    console.log("Merge this into ~/.claude/settings.json (and each Claude profile's settings.json):\n");
-    console.log(JSON.stringify(hooksSnippet(), null, 2));
-    return;
+    throw new Error('Usage: hydra profile <list|add|use> ...');
   }
 
   if (cmd === 'sync-skills') {
-    const results = syncSkills({
-      ...(flags.source ? { source: flags.source } : {}),
-      force: Boolean(flags.force),
-    });
-    const counts = results.reduce((acc, r) => {
-      acc[r.status] = (acc[r.status] || 0) + 1;
-      return acc;
-    }, {});
+    const results = syncSkills({ ...(flags.source ? { source: flags.source } : {}), force: Boolean(flags.force) });
+    const counts = results.reduce((acc, r) => ({ ...acc, [r.status]: (acc[r.status] || 0) + 1 }), {});
     console.log('Skill sync complete:', counts);
+    return;
+  }
+
+  if (cmd === 'hook') return runHook(rest[0]);
+
+  if (cmd === 'hooks') {
+    console.log("Merge this into ~/.claude/settings.json. Accounts that Hydra launches get it automatically.\n");
+    console.log(JSON.stringify(hooksSnippet(), null, 2));
     return;
   }
 

@@ -1,8 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import http from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { spawnAgent } from './profiles.js';
 
 function gitInfo(repoDir) {
   try {
@@ -98,63 +96,4 @@ export function writeHandoff(session, { repoDir, note = '', keepIfNewerThan } = 
   fs.writeFileSync(outPath, content, 'utf8');
   excludeFromGit(targetDir);
   return outPath;
-}
-
-export async function createAgyConversation(promptText, { title = 'Hydra Handoff' } = {}) {
-  const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
-  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!addr || !csrf) {
-    return { ok: false, reason: 'ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN not set in this shell.' };
-  }
-
-  const [host, port] = addr.split(':');
-  const payload = JSON.stringify({
-    title,
-    prompt: [{ text: promptText }],
-    ...(process.env.ANTIGRAVITY_PROJECT_ID ? { projectId: process.env.ANTIGRAVITY_PROJECT_ID } : {}),
-  });
-
-  return new Promise((resolve) => {
-    const req = http.request(
-      {
-        hostname: host,
-        port: Number(port),
-        path: '/product.v1.ConversationService/CreateConversation',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Connect-Protocol-Version': '1',
-          'x-antigravity-csrf-token': csrf,
-          'Content-Length': Buffer.byteLength(payload),
-        },
-      },
-      (res) => {
-        let data = '';
-        res.on('data', (c) => (data += c));
-        res.on('end', () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, body: data }));
-      },
-    );
-    req.on('error', (err) => resolve({ ok: false, reason: err.message }));
-    req.write(payload);
-    req.end();
-  });
-}
-
-export async function launchTarget(target, handoffPath, { cwd = process.cwd(), env = process.env } = {}) {
-  const prompt = `Read ${handoffPath} and continue the task from where the previous session left off.`;
-
-  if (target === 'agy') {
-    const res = await createAgyConversation(prompt, { title: `Handoff: ${path.basename(cwd)}` });
-    if (!res.ok) {
-      console.log(`Could not auto-create Antigravity conversation (${res.reason}).`);
-      console.log(`Open Antigravity and paste:\n  ${prompt}`);
-    } else {
-      console.log('Started new Antigravity conversation with handoff.');
-    }
-    return;
-  }
-
-  const cmd = target === 'codex' ? 'codex' : 'claude';
-  const child = spawnAgent(cmd, [prompt], { cwd, env, stdio: 'inherit' });
-  await new Promise((resolve) => child.on('exit', resolve));
 }

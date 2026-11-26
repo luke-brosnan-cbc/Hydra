@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { listSessions } from './adapters.js';
 import { writeHandoff } from './handoff.js';
 
-function notifyWindows(title, message) {
+export function notifyWindows(title, message) {
   if (process.platform !== 'win32') return;
   const safeTitle = title.replace(/'/g, "''");
   const safeMsg = message.replace(/'/g, "''");

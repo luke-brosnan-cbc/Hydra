@@ -10,6 +10,8 @@ name: handoff
 description: Write HANDOFF.md so a fresh session (Claude, Codex or Antigravity) can continue the work. Use when the user asks for a handoff, or when a [hydra] message says context is high.
 ---
 
+<!-- hydra-managed: Hydra updates this file. Delete this line to keep your own edits. -->
+
 # Handoff
 
 Write \`HANDOFF.md\` in the repository root. Be specific. The next agent has none of your context.
@@ -22,7 +24,7 @@ Write \`HANDOFF.md\` in the repository root. Be specific. The next agent has non
 6. **Open problems**: known bugs and unknowns.
 7. **Next step**: the exact next action, then the remaining tasks in order.
 
-Then tell the user the path. A new Claude session in this folder loads it automatically. For another agent: \`hydra handoff --to codex --launch\`.
+Then tell the user the path. A new Claude session in this folder loads it automatically. Under Hydra, use the hydra-switch skill to continue in another agent or account.
 `;
 
 function samePath(a, b) {
@@ -31,13 +33,40 @@ function samePath(a, b) {
   return process.platform === 'win32' ? norm(a).toLowerCase() === norm(b).toLowerCase() : norm(a) === norm(b);
 }
 
-export function ensureHandoffSkill(sourceDir) {
-  const skillDir = path.join(sourceDir, 'handoff');
-  const skillFile = path.join(skillDir, 'SKILL.md');
-  if (fs.existsSync(skillFile)) return false;
-  fs.mkdirSync(skillDir, { recursive: true });
-  fs.writeFileSync(skillFile, HANDOFF_SKILL_MD, 'utf8');
-  return true;
+const SWITCH_SKILL_MD = `---
+name: hydra-switch
+description: Move the current task to another agent (Claude, Codex, Antigravity), another account, a fresh session or another model through Hydra. Use when the user asks to switch agent, account or model, or when a [hydra] message says to run hydra switch.
+---
+
+<!-- hydra-managed: Hydra updates this file. Delete this line to keep your own edits. -->
+
+# Hydra switch
+
+1. Write \`HANDOFF.md\` with the handoff skill.
+2. Run one shell command:
+   - \`hydra switch claude\`, \`hydra switch codex\` or \`hydra switch agy\`: another agent.
+   - \`hydra switch next\`: the same agent on the account with the most usage left.
+   - \`hydra switch fresh\`: the same agent and account in a new session.
+   - \`hydra switch <route>\`: a route from \`~/.hydra/config.json\`, for example \`writing\`.
+   - Add \`--model <name>\`, \`--effort <level>\` or \`--account <name>\` to choose them.
+3. Stop. Hydra ends this session and starts the next one from HANDOFF.md.
+
+In PowerShell, use \`hydra.cmd\`. If the command says "Not running inside Hydra", tell the user to start the agent with \`hydra\`.
+`;
+
+const MANAGED = '<!-- hydra-managed';
+
+// Writes Hydra's own skills. Updates them later only while they keep the hydra-managed line.
+export function ensureHydraSkills(sourceDir) {
+  const written = [];
+  for (const [name, body] of [['handoff', HANDOFF_SKILL_MD], ['hydra-switch', SWITCH_SKILL_MD]]) {
+    const file = path.join(sourceDir, name, 'SKILL.md');
+    if (fs.existsSync(file) && !fs.readFileSync(file, 'utf8').includes(MANAGED)) continue;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, body, 'utf8');
+    written.push(name);
+  }
+  return written;
 }
 
 export function getSkillTargets({ home = os.homedir(), hydraHome = getHydraHome() } = {}) {
@@ -64,7 +93,7 @@ export function syncSkills({
     throw new Error(`Source skills directory does not exist: ${source}`);
   }
   if (installHandoff) {
-    ensureHandoffSkill(source);
+    ensureHydraSkills(source);
   }
 
   const skillDirs = fs

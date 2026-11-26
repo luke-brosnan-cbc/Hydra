@@ -1,0 +1,157 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import React from 'react';
+import { render } from 'ink-testing-library';
+
+import { resolveTarget, matchRoute } from '../src/route.js';
+import { loadOf, pickAccount, codexUsageFrom } from '../src/usage.js';
+import { buildLaunch, resolveSwitch, supervise, requestSwitch } from '../src/launch.js';
+import { loadConfig } from '../src/profiles.js';
+import { routeHint, promptNudge, statusline } from '../src/hooks.js';
+import { Home, parseMouse, chipColumns } from '../src/ui.js';
+
+const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-test-'));
+
+function cfgWith(hydraHome, accounts = {}) {
+  const cfg = loadConfig(hydraHome);
+  for (const [agent, names] of Object.entries(accounts)) {
+    for (const n of names) cfg.profiles[agent][n] = path.join(hydraHome, 'profiles', agent, n);
+  }
+  return cfg;
+}
+
+test('routes pick agent, model and effort; overrides and bindings win', () => {
+  const hydraHome = mkTmp();
+  const cfg = cfgWith(hydraHome, { claude: ['work'] });
+  const pick = () => 'default';
+  assert.equal(matchRoute('please write an email to Sam', cfg).name, 'writing');
+  const t = resolveTarget({ prompt: 'write an email to Sam', cfg, pick, cwd: hydraHome });
+  assert.deepEqual([t.agent, t.model, t.effort, t.route], ['claude', 'sonnet', 'low', 'writing']);
+  assert.equal(resolveTarget({ prompt: 'fix the failing test', cfg, pick, override: { model: 'haiku' }, cwd: hydraHome }).model, 'haiku');
+  // A route for claude does not leak its model into a codex launch.
+  assert.equal(resolveTarget({ prompt: 'write an email', cfg, pick, override: { agent: 'codex' }, cwd: hydraHome }).model, null);
+  cfg.projects[process.platform === 'win32' ? hydraHome.toLowerCase() : hydraHome] = { claude: 'work' };
+  assert.equal(resolveTarget({ cfg, pick, cwd: path.join(hydraHome, 'sub') }).account, 'work');
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+});
+
+test('balancer skips full accounts and treats expired windows as empty', () => {
+  const now = Date.now() / 1000;
+  assert.equal(loadOf({ windows: [{ usedPct: 95, resetsAt: now - 10 }, { usedPct: 40, resetsAt: now + 99 }] }), 40);
+  const hydraHome = mkTmp();
+  const cfg = cfgWith(hydraHome, { claude: ['a', 'b'] });
+  const usage = { default: 97, a: 60, b: 20 };
+  const usageOf = (acc) => ({ windows: [{ usedPct: usage[acc], resetsAt: now + 99 }] });
+  assert.equal(pickAccount('claude', { cfg, usageOf }), 'b');
+  const current = { agent: 'claude', account: 'b', model: 'opus', effort: 'high' };
+  const next = resolveSwitch({ account: 'next' }, current, { cfg, usageOf });
+  assert.deepEqual([next.account, next.model], ['a', 'opus']);
+  // Switching agent drops the old agent's model.
+  assert.equal(resolveSwitch({ agent: 'codex', account: 'default' }, current, { cfg }).model, null);
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+});
+
+test('reads Codex rate limits from a transcript', () => {
+  const dir = mkTmp();
+  const f = path.join(dir, 'r.jsonl');
+  const rl = { primary: { used_percent: 12, window_minutes: 300, resets_at: 5 }, secondary: { used_percent: 30, window_minutes: 10080, resets_at: 6 }, plan_type: 'plus' };
+  fs.writeFileSync(f, JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', rate_limits: rl } }));
+  assert.deepEqual(codexUsageFrom(f).windows.map((w) => [w.label, w.usedPct]), [['5h', 12], ['7d', 30]]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('builds native command lines per agent and account', () => {
+  const hydraHome = mkTmp();
+  const cfg = cfgWith(hydraHome, { claude: ['work'], agy: ['two'] });
+  const c = buildLaunch({ agent: 'claude', account: 'work', model: 'opus', effort: 'high' }, { prompt: 'go', cfg, hydraHome });
+  assert.deepEqual(c.args.filter((a) => !a.endsWith('.json')), ['--model', 'opus', '--effort', 'high', '--settings', 'go']);
+  assert.equal(c.env.CLAUDE_CONFIG_DIR, cfg.profiles.claude.work);
+  assert.equal(JSON.parse(fs.readFileSync(c.args[5], 'utf8')).autoCompactEnabled, false);
+  const x = buildLaunch({ agent: 'codex', account: 'default', model: 'gpt-6-luna', effort: 'low' }, { prompt: 'go', cfg, hydraHome });
+  assert.deepEqual(x.args, ['-m', 'gpt-6-luna', '-c', 'model_reasoning_effort=low', 'go']);
+  const a = buildLaunch({ agent: 'agy', account: 'two', model: null, effort: null }, { prompt: 'go', resume: 'abc', cfg, hydraHome });
+  assert.deepEqual(a.args, ['--conversation', 'abc', '-i', 'go']);
+  assert.equal(a.env.USERPROFILE, cfg.profiles.agy.two);
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+});
+
+test('supervisor hands off from one agent to the next on hydra switch', async () => {
+  const hydraHome = mkTmp();
+  const repo = path.join(hydraHome, 'repo');
+  fs.mkdirSync(repo);
+  const agentJs = path.join(hydraHome, 'agent.js');
+  // Fake agent: "claude" writes a handoff, asks for codex, then hangs until killed. "codex" records its prompt and exits.
+  fs.writeFileSync(
+    agentJs,
+    [
+      "const fs = require('fs');",
+      "if (process.argv[2] === 'claude') {",
+      "  fs.writeFileSync('HANDOFF.md', 'from claude');",
+      "  fs.writeFileSync(process.env.HYDRA_SIGNAL, JSON.stringify({ agent: 'codex' }));",
+      '  setInterval(() => {}, 1000);',
+      '} else {',
+      "  fs.writeFileSync('codex-ran.txt', process.argv.slice(3).join(' '));",
+      '}',
+    ].join('\n'),
+  );
+  const cfg = loadConfig(hydraHome);
+  const build = (t, { prompt }) => ({ cmd: 'node', args: [agentJs, t.agent, prompt], env: process.env });
+  const logs = [];
+  const first = { agent: 'claude', account: 'default', model: null, effort: null };
+  const last = await supervise(first, { cwd: repo, cfg, hydraHome, build, log: (m) => logs.push(m) });
+  assert.equal(last.agent, 'codex');
+  assert.match(fs.readFileSync(path.join(repo, 'codex-ran.txt'), 'utf8'), /HANDOFF\.md/);
+  assert.equal(fs.readFileSync(path.join(repo, 'HANDOFF.md'), 'utf8'), 'from claude');
+  assert.match(logs[0], /claude\/default → codex/);
+  assert.throws(() => requestSwitch({}, undefined), /Not running inside Hydra/);
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+});
+
+test('hooks: route hint, usage-based rotation nudge, account in status line', () => {
+  assert.equal(routeHint({ name: 'writing', agent: 'claude', model: 'sonnet' }, 'claude-opus-5-5'), '→ sonnet (writing): /model sonnet');
+  assert.equal(routeHint({ name: 'writing', agent: 'claude', model: 'sonnet' }, 'claude-sonnet-5-5'), '');
+  const hydraHome = mkTmp();
+  const cfg = loadConfig(hydraHome);
+  const now = Math.floor(Date.now() / 1000);
+  const input = {
+    session_id: 's1',
+    model: { id: 'claude-opus-5-5', display_name: 'Opus' },
+    context_window: { total_input_tokens: 1, context_window_size: 200000, used_percentage: 10 },
+    rate_limits: { five_hour: { used_percentage: 93, resets_at: now + 999 }, seven_day: { used_percentage: 20, resets_at: now + 9999 } },
+  };
+  assert.match(statusline(input, { hydraHome, account: 'default' }), /default 5h 93% 7d 20%/);
+  const nudge = promptNudge({ session_id: 's1', prompt: 'hi' }, { hydraHome, cfg, env: { HYDRA_SIGNAL: 'x' } });
+  assert.match(nudge, /hydra switch next/);
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+});
+
+test('home screen shows pickers, routes as you type, and launches', async () => {
+  const hydraHome = mkTmp();
+  const cfg = loadConfig(hydraHome);
+  const results = [];
+  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], onDone: (r) => results.push(r) }));
+  const tick = () => new Promise((r) => setTimeout(r, 60));
+  await tick();
+  assert.match(ui.lastFrame(), /claude ▾/);
+  for (const ch of 'write an email') {
+    ui.stdin.write(ch);
+    await tick();
+  }
+  assert.match(ui.lastFrame(), /route: writing/);
+  assert.match(ui.lastFrame(), /sonnet ▾/);
+  ui.stdin.write('\r');
+  await tick();
+  assert.equal(results[0].kind, 'new');
+  assert.equal(results[0].target.model, 'sonnet');
+  assert.equal(results[0].prompt, 'write an email');
+  ui.unmount();
+
+  assert.deepEqual(parseMouse('\x1b[<0;12;1M'), [{ button: 0, x: 12, y: 1, press: true }]);
+  assert.deepEqual(parseMouse('[<0;3;5m'), [{ button: 0, x: 3, y: 5, press: false }]);
+  const spans = chipColumns(['claude ▾', 'default ▾'], 40);
+  assert.deepEqual(spans, [[18, 27], [29, 39]]);
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+});

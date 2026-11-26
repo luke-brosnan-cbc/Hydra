@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { loadConfig } from './profiles.js';
 
 const DEFAULT_WINDOWS = {
   claude: 200_000,
@@ -8,13 +9,32 @@ const DEFAULT_WINDOWS = {
   agy: 1_000_000,
 };
 
-export function getDefaultRoots(home = os.homedir()) {
-  return {
-    claude: path.join(home, '.claude', 'projects'),
-    codex: path.join(home, '.codex', 'sessions'),
-    agy: path.join(home, '.gemini', 'antigravity-cli', 'brain'),
-  };
+const HISTORY_DIR = {
+  claude: (home) => path.join(home, '.claude', 'projects'),
+  codex: (home) => path.join(home, '.codex', 'sessions'),
+  agy: (home) => path.join(home, '.gemini', 'antigravity-cli', 'brain'),
+};
+// Inside a Hydra account folder (CLAUDE_CONFIG_DIR, CODEX_HOME, or agy's moved home).
+const PROFILE_HISTORY_DIR = {
+  claude: (dir) => path.join(dir, 'projects'),
+  codex: (dir) => path.join(dir, 'sessions'),
+  agy: (dir) => HISTORY_DIR.agy(dir),
+};
+
+// History folders for every account of one agent: [{ dir, account }].
+export function accountRoots(agent, cfg = loadConfig(), home = os.homedir()) {
+  return [
+    { dir: HISTORY_DIR[agent](home), account: 'default' },
+    ...Object.entries(cfg.profiles?.[agent] || {}).map(([account, dir]) => ({ dir: PROFILE_HISTORY_DIR[agent](dir), account })),
+  ];
 }
+
+export function getDefaultRoots(home = os.homedir(), cfg = loadConfig()) {
+  return Object.fromEntries(Object.keys(HISTORY_DIR).map((a) => [a, accountRoots(a, cfg, home)]));
+}
+
+// Roots may be a folder, a list of folders, or [{ dir, account }].
+const normRoots = (r) => (r == null ? [] : Array.isArray(r) ? r : [r]).map((x) => (typeof x === 'string' ? { dir: x, account: 'default' } : x));
 
 function walkJsonl(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -240,21 +260,18 @@ export function parseSession(filePath, provider) {
 export function listSessionFiles({ provider, roots = getDefaultRoots(), limit = 20 } = {}) {
   const providers = provider ? [provider] : ['claude', 'codex', 'agy'];
   const files = [];
+  const add = (p, account, filePath) => files.push({ provider: p, account, filePath, mtimeMs: fs.statSync(filePath).mtimeMs });
 
   for (const p of providers) {
-    const root = roots[p];
-    if (!root || !fs.existsSync(root)) continue;
-    if (p === 'agy') {
-      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        const candidate = path.join(root, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
-        if (fs.existsSync(candidate)) {
-          files.push({ provider: p, filePath: candidate, mtimeMs: fs.statSync(candidate).mtimeMs });
-        }
+    for (const { dir, account } of normRoots(roots[p])) {
+      if (!fs.existsSync(dir)) continue;
+      if (p !== 'agy') {
+        for (const f of walkJsonl(dir)) add(p, account, f);
+        continue;
       }
-    } else {
-      for (const f of walkJsonl(root)) {
-        files.push({ provider: p, filePath: f, mtimeMs: fs.statSync(f).mtimeMs });
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const candidate = path.join(dir, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+        if (entry.isDirectory() && fs.existsSync(candidate)) add(p, account, candidate);
       }
     }
   }
@@ -267,7 +284,7 @@ export function listSessions({ provider, roots, limit = 10 } = {}) {
   const files = listSessionFiles({ provider, roots, limit: limit * 2 });
   const sessions = [];
   for (const f of files) {
-    const s = parseSession(f.filePath, f.provider);
+    const s = { ...parseSession(f.filePath, f.provider), account: f.account };
     if (s.messages.length === 0) continue;
     sessions.push({ ...s, mtimeMs: f.mtimeMs });
     if (sessions.length >= limit) break;
@@ -278,7 +295,7 @@ export function listSessions({ provider, roots, limit = 10 } = {}) {
 export function findSession(idOrPrefix, { provider, roots } = {}) {
   const files = listSessionFiles({ provider, roots, limit: 200 });
   for (const f of files) {
-    const s = parseSession(f.filePath, f.provider);
+    const s = { ...parseSession(f.filePath, f.provider), account: f.account };
     if (s.id === idOrPrefix || s.id.startsWith(idOrPrefix)) return s;
   }
   return null;
@@ -290,7 +307,7 @@ export function searchSessions(query, { provider, roots, limit = 10, scanLimit =
   const hits = [];
 
   for (const f of files) {
-    const s = parseSession(f.filePath, f.provider);
+    const s = { ...parseSession(f.filePath, f.provider), account: f.account };
     for (const m of s.messages) {
       const idx = m.text.toLowerCase().indexOf(needle);
       if (idx >= 0) {
