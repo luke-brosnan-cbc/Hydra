@@ -49,96 +49,51 @@ function Logo() {
         h(Text, { key: col, color: GRADIENT[(col + row + t) % GRADIENT.length] }, ch)))));
 }
 
-// Three heads on one body: Claude (left), OpenAI/Codex (middle), Gemini/Antigravity (right).
-// Drawn as [row, col, text] strokes on the left half. The right half is the mirror image.
-const MIRROR = { '/': '\\', '\\': '/', '(': ')', ')': '(', '<': '>', '>': '<', '`': "'", "'": '`', ',': '.' };
-const HALF = 30;
-const STROKES = [
-  // left head, facing left
-  [1, 6, '/\\  /\\'],
-  [2, 3, "_.'  \\/  `._"],
-  [3, 1, ",'  (●)       `."],
-  [4, 0, '<__,_            \\'],
-  [5, 2, '\\vVv\\    ,      |'],
-  [6, 3, '\\^^/   /       |'],
-  // its neck, curving into the body
-  [7, 9, '/       \\'],
-  [8, 9, '|  )     \\'],
-  [9, 9, '\\  )      `.'],
-  [10, 10, '`.  )      `-.'],
-  [11, 12, "`-._        `-'"],
-  [12, 16, '`-.___________'],
-  // middle head, left half
-  [0, 22, '/\\'],
-  [1, 21, '/  \\__.--'],
-  [2, 20, '|   (●)'],
-  [3, 21, '\\'],
-  [4, 22, '\\  ._vVv'],
-  [5, 23, '\\ \\^^^^'],
-  [7, 26, '|  )'],
-  [8, 26, '| ('],
-  [9, 26, '|  )'],
-  [10, 26, '| ('],
+// Three heads on one body, converted to braille (2x4 dots per character) from a density ASCII drawing.
+export const HYDRA = [
+  '                  ⡀     ⣠⣶⣿⣿⣿⣿⡶⠃',
+  '           ⣤⣄⣰⣶⣛⣛⣿⣿⣁⡲⣤⡀⢐⣿⣿⣿⡿⢿⣿⠁ ⣀⣤⠴⢤⣶⣶⣶⣆⣤⡤',
+  '             ⢸⣿⠯⠛⠋⠉⢻⣿⣿⣷⡀⢻⣿⣿⠓  ⢀⣾⣿⣿⡿⠟⠛⠛⠿⣿⣶⣿⣿⠿⠶⠄',
+  '               ⢀⣠⣶⣟⣩⣥⣶⣾⣭⣵⣿⣿⣷⣤⡀⠸⣿⣿⣿⣶⣿⣿⣟⠲⣤  ⠉⠑',
+  '           ⢠⣶⣆⣿⣿⣿⣿⡿⠛⣿⣿⣿⣿⣿⣮⢻⣿⣿⣷⡄⢸⣿⣿⡿⠟⠙⣿⣧⣿⣧⠄⣀',
+  '              ⣹⣿⠟⠋  ⠘⠿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣁⠄ ⠙⠻⣿⣿⣿⣿⡶⠾⠤',
+  '      ⣀⣀⡤⠤⠔⠂    ⣀⣀⡤⢀⣠⣄⡈⣻⣿⣿⣿⣷⡹⠿⠁⠻⣿⣿⠋     ⠉⠻⢿⠤',
+  '     ⠘⢷⣧⣤⢤⣶⣶⣶⣶⣶⣾⣿⣿⣧⣽⣿⣿⣿⣿⣿⣿⣿⣿⡛  ⢀⣿⣧⣤⣤⣤⣤⡤⣤⣀',
+  '     ⢠⣾⣿⣿⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠿⣿⣿⣿⣿⣿⣿⣿⣉⢁⣴⣾⣿⣿⣿⣿⣛⣛⣛⣿⣭⣾⣿⡆',
+  '     ⠈⠻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶⣶⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠿⠿⠛⠁',
+  '        ⠉⠉⠛⠛⠛⠛⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠟⠛⠛⠋',
+  '                 H  Y  D  R  A',
 ];
-export const HYDRA = (() => {
-  const grid = Array.from({ length: 13 }, () => Array(HALF).fill(' '));
-  for (const [r, c, text] of STROKES) [...text].forEach((ch, i) => ch !== ' ' && (grid[r][c + i] = ch));
-  const art = grid.map((g) => g.join('') + [...g].reverse().map((c) => MIRROR[c] || c).join(''));
-  art[6] = art[6].slice(0, 24) + "'.________.'" + art[6].slice(36); // jaw corners do not mirror
-  return [...art, `${' '.repeat(HALF - 5)}H Y D R A`];
-})();
+const HEAD_ROWS = 3;
+// Top rows hold the heads: Claude (left), OpenAI/Codex (middle), Gemini/Antigravity (right).
+const headOf = (row, col) => (row >= HEAD_ROWS ? null : col < 24 ? 'claude' : col <= 30 ? 'codex' : 'agy');
 
-const BODY_ROW = 12;
-// Heads own rows 0-6; their necks run down to row 11.
-function headOf(row, col) {
-  if (row >= BODY_ROW) return null;
-  const [lo, hi] = row <= 6 ? [20, 39] : [25, 34];
-  return col < lo ? 'claude' : col > hi ? 'agy' : 'codex';
-}
-
-function cellColor(row, col, active) {
+function cellColor(row, col, active, t) {
   const head = headOf(row, col);
-  if (!head) return GRADIENT[col % GRADIENT.length];
-  if (head !== active) return '#4b5563';
-  if (head === 'agy') return col < 50 ? '#4285f4' : '#9b72cb'; // Gemini blue to purple
+  if (!head) return GRADIENT[(col + row + t) % GRADIENT.length];
+  if (head !== active) return '#6b7280';
+  if (head === 'agy') return col < 38 ? '#4285f4' : '#9b72cb'; // Gemini blue to purple
   return AGENT_COLOR[head];
 }
 
-// The hydra rises row by row on opening, then the eyes open. After that the selected agent's head blinks now and then.
+// The hydra rises row by row on opening, then stays. The selected agent's head is lit and the body shimmers.
 export function Hydra({ active }) {
   const rows = HYDRA.length;
-  const [rise, setRise] = useState(0);
-  const [blink, setBlink] = useState(true);
+  const [t, setT] = useState(0);
   useEffect(() => {
-    let r = 0;
-    const id = setInterval(() => {
-      setRise(++r);
-      if (r >= rows) {
-        clearInterval(id);
-        setTimeout(() => setBlink(false), 200);
-      }
-    }, 70);
+    const id = setInterval(() => setT((v) => (v < rows + 24 ? v + 1 : v)), 70);
     return () => clearInterval(id);
   }, []);
-  useEffect(() => {
-    const id = setInterval(() => {
-      setBlink(true);
-      setTimeout(() => setBlink(false), 160);
-    }, 4000);
-    return () => clearInterval(id);
-  }, []);
-
-  const rising = rise < rows;
+  const rise = Math.min(t, rows);
   return h(Box, { flexDirection: 'column' }, HYDRA.map((line, row) => {
     if (row < rows - rise) return h(Text, { key: row }, ' ');
     // Merge neighbouring cells of the same colour into one Text.
     const runs = [];
     [...line].forEach((ch, col) => {
-      const closed = ch === '●' && (rising || (blink && headOf(row, col) === active));
-      const color = row === rows - 1 ? GRADIENT[(col + rise) % GRADIENT.length] : cellColor(row, col, active);
+      const color = cellColor(row, col, active, t);
       const last = runs[runs.length - 1];
-      if (last && last.color === color) last.text += closed ? '─' : ch;
-      else runs.push({ color, text: closed ? '─' : ch });
+      if (last && last.color === color) last.text += ch;
+      else runs.push({ color, text: ch });
     });
     return h(Text, { key: row, bold: row === rows - 1 }, runs.map((r, i) => h(Text, { key: i, color: r.color }, r.text)));
   }));
@@ -180,7 +135,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const { stdout } = useStdout();
   const columns = stdout?.columns || 100;
   // The full hydra needs room. Short or narrow terminals get the small wordmark.
-  const big = columns >= 110 && (stdout?.rows ?? 40) >= 30;
+  const big = columns >= 96 && (stdout?.rows ?? 40) >= 30;
   const menuTop = (big ? HYDRA.length : LOGO.length) + 2; // first menu item row, below the menu's top border
   const [prompt, setPrompt] = useState('');
   const [override, setOverride] = useState({});
