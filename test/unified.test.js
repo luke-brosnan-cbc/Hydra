@@ -156,10 +156,11 @@ test('home screen shows pickers, routes as you type, and launches', async () => 
   fs.rmSync(hydraHome, { recursive: true, force: true });
 });
 
-test('hydra logo draws the selected agent logo and none by default', async () => {
-  const { hydraPixels } = await import('../src/logo.js');
-  const count = (g, v) => g.flat().filter((p) => p === v).length;
-  assert.equal(count(hydraPixels(null), 2), 0);
-  for (const a of ['claude', 'codex', 'agy']) assert.ok(count(hydraPixels(a), 2) > 20, a);
-  assert.equal(count(hydraPixels(null), 3), 4); // four eyes on three heads
+test('hydra emblem has a version per agent, all the same size', async () => {
+  const { EMBLEM } = await import('../src/emblem.js');
+  const size = (a) => `${a[0].length}x${a.length}`;
+  for (const k of ['claude', 'codex', 'agy']) {
+    assert.equal(size(EMBLEM[k]), size(EMBLEM.none));
+    assert.notDeepEqual(EMBLEM[k], EMBLEM.none, k);
+  }
 });

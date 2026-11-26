@@ -4,7 +4,7 @@ import { AGENTS, loadConfig, listAccounts } from './profiles.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, loadOf } from './usage.js';
 import { listSessions } from './adapters.js';
-import { hydraCells, W, H } from './logo.js';
+import { EMBLEM } from './emblem.js';
 
 const h = React.createElement;
 
@@ -51,37 +51,34 @@ function Logo() {
 }
 
 const THEME = { claude: '#d97757', codex: '#e5e7eb', agy: '#4285f4' };
-const LOGO_INK = { claude: '#ffffff', codex: '#111827', agy: '#ffffff' };
-const EYE = '#fde047';
-export const HYDRA_ROWS = H / 2 + 1; // pixel rows in pairs, plus the wordmark
+const EMBLEM_W = EMBLEM.none[0].length;
 
-// The hydra rises row by row on opening, then stays. With no agent chosen it shimmers in the Hydra gradient.
-// With an agent chosen (route or manual pick) it takes that agent's colour and logo.
+// The hydra emblem rises row by row on opening, then stays. With no agent chosen it shimmers in the Hydra
+// gradient. With an agent chosen (route or manual pick) it takes that agent's colour and chest logo.
 export function Hydra({ active }) {
+  const art = EMBLEM[active] || EMBLEM.none;
   const [t, setT] = useState(0);
   useEffect(() => {
     const id = setInterval(() => setT((v) => v + 1), 90);
     return () => clearInterval(id);
   }, []);
-  const cells = useMemo(() => hydraCells(active), [active]);
-  const paint = (v, x) => (!v ? undefined : v === 3 ? EYE : v === 2 ? LOGO_INK[active] : active ? THEME[active] : GRADIENT[(x + t) % GRADIENT.length]);
-  const rise = Math.min(t, cells.length + 1);
-  const lines = cells.map((row, y) => {
-    if (y < cells.length - rise) return h(Text, { key: y }, ' ');
-    // Merge neighbouring cells with the same colours into one Text.
+  const rise = Math.min(t, art.length);
+  const lines = art.map((line, y) => {
+    if (y < art.length - rise) return h(Text, { key: y }, ' ');
+    if (active) return h(Text, { key: y, color: THEME[active] }, line);
+    // Diagonal bands of the gradient, moving over time. One Text per band.
     const runs = [];
-    row.forEach((c, x) => {
-      const fg = paint(c.top, x);
-      const bg = paint(c.bottom, x);
+    [...line].forEach((ch, x) => {
+      const color = GRADIENT[Math.floor((x + y * 2 + t) / 4) % GRADIENT.length];
       const last = runs[runs.length - 1];
-      if (last && last.fg === fg && last.bg === bg) last.text += c.ch;
-      else runs.push({ fg, bg, text: c.ch });
+      if (last && last.color === color) last.text += ch;
+      else runs.push({ color, text: ch });
     });
-    return h(Text, { key: y }, runs.map((r, i) => h(Text, { key: i, color: r.fg, backgroundColor: r.bg }, r.text)));
+    return h(Text, { key: y }, runs.map((r, i) => h(Text, { key: i, color: r.color }, r.text)));
   });
   const word = 'H  Y  D  R  A';
-  lines.push(h(Text, { key: 'w', bold: true, color: active ? THEME[active] : GRADIENT[t % GRADIENT.length] }, `${' '.repeat((W - word.length) >> 1)}${word}`));
-  return h(Box, { flexDirection: 'column' }, lines);
+  lines.push(h(Text, { key: 'w', bold: true, color: active ? THEME[active] : GRADIENT[t % GRADIENT.length] }, `${' '.repeat((EMBLEM_W - word.length) >> 1)}${word}`));
+  return h(Box, { flexDirection: 'column', marginRight: 2, flexShrink: 0 }, lines);
 }
 
 function Bar({ pct, width = 10 }) {
@@ -120,8 +117,9 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const { stdout } = useStdout();
   const columns = stdout?.columns || 100;
   // The full hydra needs room. Short or narrow terminals get the small wordmark.
-  const big = columns >= 112 && (stdout?.rows ?? 40) >= 30;
-  const menuTop = (big ? HYDRA_ROWS : LOGO.length) + 2; // first menu item row, below the menu's top border
+  // The emblem sits left of the panel when there is room. Otherwise the small wordmark goes on top.
+  const big = columns >= EMBLEM_W + 64;
+  const menuTop = (big ? 3 : LOGO.length) + 2; // first menu item row, below the menu's top border
   const [prompt, setPrompt] = useState('');
   const [override, setOverride] = useState({});
   const [focus, setFocus] = useState('prompt'); // prompt | chips | menu | sessions
@@ -218,9 +216,10 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const menu = focus === 'menu' && h(Box, { flexDirection: 'column', alignSelf: 'flex-end', borderStyle: 'round', borderColor: 'gray', paddingX: 1 },
     options(CHIPS[chip]).map((o, i) => h(Text, { key: String(o), inverse: i === menuIdx }, ` ${o ?? 'default'} `)));
 
-  return h(Box, { flexDirection: 'column', paddingX: 1, width: columns },
+  const panelW = columns - 2 - (big ? EMBLEM_W + 2 : 0);
+  const panel = h(Box, { flexDirection: 'column', width: panelW },
     h(Box, { justifyContent: 'space-between' },
-      big ? h(Hydra, { active: override.agent || route?.agent || null }) : h(Logo),
+      big ? h(Box) : h(Logo),
       h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
         chipBar,
         h(Text, { dimColor: true }, route ? `route: ${route.name}` : Object.keys(override).length ? 'manual' : 'from config'),
@@ -236,7 +235,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
         ? recent.map((s, i) => h(Box, { key: `${s.provider}-${s.id}` },
             h(Text, { inverse: focus === 'sessions' && i === sel },
               h(Text, { color: AGENT_COLOR[s.provider] }, s.provider.padEnd(7)),
-              `${(s.account || 'default').padEnd(10)} ${String(Math.round(s.pct)).padStart(3)}%  ${ago(s.mtimeMs).padStart(4)}  ${s.title.slice(0, Math.max(10, columns - 40))}`)))
+              `${(s.account || 'default').padEnd(10)} ${String(Math.round(s.pct)).padStart(3)}%  ${ago(s.mtimeMs).padStart(4)}  ${s.title.slice(0, Math.max(10, panelW - 32))}`)))
         : h(Text, { dimColor: true }, 'none yet')),
     h(Box, { flexDirection: 'column', marginTop: 1 }, h(Text, { bold: true }, 'Usage'), h(UsagePanel, { cfg })),
     h(Box, { marginTop: 1 },
@@ -244,6 +243,9 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
         focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Esc back'
           : focus === 'chips' || focus === 'menu' ? '←→ pick · Enter open/choose · Esc back · or click'
           : 'Enter start · Tab or click to change agent/account/model/effort · ↓ sessions · Ctrl+R reset · Esc quit')));
+  return h(Box, { paddingX: 1, width: columns },
+    big && h(Hydra, { active: override.agent || route?.agent || null }),
+    panel);
 }
 
 // Full-screen home. Resolves with { kind, target, prompt?, session? } or null when the user quits.
