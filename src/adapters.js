@@ -66,7 +66,8 @@ function safeJsonLines(filePath) {
 }
 
 function titleOf(messages, id) {
-  return messages.find((m) => m.role === 'user')?.text.slice(0, 80).replace(/\s+/g, ' ') || id;
+  const text = messages.find((m) => m.role === 'user')?.text.replace(/<pasted_content[^>]*>[\s\S]*?(<\/pasted_content[^>]*>|$)/g, '[paste] ');
+  return text?.replace(/\s+/g, ' ').trim().slice(0, 80) || id;
 }
 
 function extractText(content) {
