@@ -21,7 +21,8 @@ function walkJsonl(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      walkJsonl(full, out);
+      // Claude subagent transcripts share the parent's sessionId; they are not separate sessions.
+      if (entry.name !== 'subagents') walkJsonl(full, out);
     } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
       out.push(full);
     }
@@ -44,6 +45,10 @@ function safeJsonLines(filePath) {
   return rows;
 }
 
+function titleOf(messages, id) {
+  return messages.find((m) => m.role === 'user')?.text.slice(0, 80).replace(/\s+/g, ' ') || id;
+}
+
 function extractText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -59,6 +64,26 @@ function extractText(content) {
     .join('\n');
 }
 
+// Harness-injected text, not something the user typed.
+function cleanClaudeText(text) {
+  const t = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  return t.startsWith('<') ? '' : t;
+}
+
+// Context used / window, as a percentage with one decimal.
+function pctOf(tokens, contextWindow) {
+  return contextWindow ? Math.min(100, Math.round((tokens / contextWindow) * 1000) / 10) : 0;
+}
+
+// Live numbers written by `hydra hook statusline`, if the status line is installed.
+function readLiveState(sessionId, hydraHome = process.env.HYDRA_HOME || path.join(os.homedir(), '.hydra')) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(hydraHome, 'state', `${sessionId}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 export function parseClaudeSession(filePath) {
   const rows = safeJsonLines(filePath);
   let id = path.basename(filePath, '.jsonl');
@@ -66,18 +91,24 @@ export function parseClaudeSession(filePath) {
   let updatedAt = '';
   let tokens = 0;
   const messages = [];
+  const filesTouched = new Set();
 
   for (const row of rows) {
     if (row.sessionId) id = row.sessionId;
     if (row.cwd && !cwd) cwd = row.cwd;
     if (row.timestamp) updatedAt = row.timestamp;
 
-    if (row.type === 'user' && row.message) {
-      const text = extractText(row.message.content).trim();
+    if (row.type === 'user' && row.message && !row.isMeta) {
+      const text = cleanClaudeText(extractText(row.message.content));
       if (text) messages.push({ role: 'user', text, timestamp: row.timestamp || '' });
     } else if (row.type === 'assistant' && row.message) {
       const text = extractText(row.message.content).trim();
       if (text) messages.push({ role: 'assistant', text, timestamp: row.timestamp || '' });
+      for (const part of Array.isArray(row.message.content) ? row.message.content : []) {
+        if (part?.type === 'tool_use' && part.input?.file_path && ['Edit', 'Write', 'NotebookEdit'].includes(part.name)) {
+          filesTouched.add(part.input.file_path);
+        }
+      }
       const u = row.message.usage;
       if (u) {
         tokens =
@@ -89,18 +120,25 @@ export function parseClaudeSession(filePath) {
     }
   }
 
-  const contextWindow = DEFAULT_WINDOWS.claude;
+  // shortcut: the transcript does not record the window size, so assume 1M once past 200k.
+  let contextWindow = tokens > DEFAULT_WINDOWS.claude ? 1_000_000 : DEFAULT_WINDOWS.claude;
+  let pct = pctOf(tokens, contextWindow);
+  const live = readLiveState(id);
+  if (live?.contextWindow) {
+    ({ tokens, contextWindow, pct } = live);
+  }
   return {
     id,
     provider: 'claude',
     filePath,
     cwd,
     updatedAt,
-    title: messages.find((m) => m.role === 'user')?.text.slice(0, 80).replace(/\s+/g, ' ') || id,
+    title: titleOf(messages, id),
     tokens,
     contextWindow,
-    pct: contextWindow ? Math.min(100, Math.round((tokens / contextWindow) * 1000) / 10) : 0,
+    pct,
     messages,
+    filesTouched: [...filesTouched],
   };
 }
 
@@ -119,9 +157,13 @@ export function parseCodexSession(filePath) {
       id = row.payload.id || row.payload.session_id || id;
       cwd = row.payload.cwd || cwd;
     } else if (row.type === 'response_item' && row.payload?.type === 'message') {
-      const role = row.payload.role === 'assistant' ? 'assistant' : 'user';
+      const role = row.payload.role;
       const text = extractText(row.payload.content).trim();
-      if (text) messages.push({ role, text, timestamp: row.timestamp || '' });
+      // Skip developer/system prompts and the AGENTS.md / context blocks Codex injects as user turns.
+      const injected = role === 'user' && (text.startsWith('<') || text.startsWith('# AGENTS.md instructions'));
+      if (text && (role === 'user' || role === 'assistant') && !injected) {
+        messages.push({ role, text, timestamp: row.timestamp || '' });
+      }
     } else if (row.type === 'event_msg' && row.payload?.type === 'token_count') {
       const info = row.payload.info;
       if (info?.last_token_usage?.total_tokens) {
@@ -141,10 +183,10 @@ export function parseCodexSession(filePath) {
     filePath,
     cwd,
     updatedAt,
-    title: messages.find((m) => m.role === 'user')?.text.slice(0, 80).replace(/\s+/g, ' ') || id,
+    title: titleOf(messages, id),
     tokens,
     contextWindow,
-    pct: contextWindow ? Math.min(100, Math.round((tokens / contextWindow) * 1000) / 10) : 0,
+    pct: pctOf(tokens, contextWindow),
     messages,
   };
 }
@@ -161,7 +203,9 @@ export function parseAgySession(filePath) {
   for (const row of rows) {
     if (row.created_at) updatedAt = row.created_at;
     if (row.source === 'USER_EXPLICIT' && row.type === 'USER_INPUT' && row.content) {
-      messages.push({ role: 'user', text: String(row.content).trim(), timestamp: row.created_at || '' });
+      const raw = String(row.content);
+      const text = (raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] ?? raw).trim();
+      messages.push({ role: 'user', text, timestamp: row.created_at || '' });
     } else if (row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE') {
       if (row.content) {
         messages.push({ role: 'assistant', text: String(row.content).trim(), timestamp: row.created_at || '' });
@@ -178,10 +222,10 @@ export function parseAgySession(filePath) {
     filePath,
     cwd: '',
     updatedAt,
-    title: messages.find((m) => m.role === 'user')?.text.slice(0, 80).replace(/\s+/g, ' ') || id,
+    title: titleOf(messages, id),
     tokens,
     contextWindow,
-    pct: contextWindow ? Math.min(100, Math.round((tokens / contextWindow) * 1000) / 10) : 0,
+    pct: pctOf(tokens, contextWindow),
     messages,
   };
 }
@@ -240,7 +284,7 @@ export function findSession(idOrPrefix, { provider, roots } = {}) {
   return null;
 }
 
-export function searchSessions(query, { provider, roots, limit = 10, scanLimit = 60 } = {}) {
+export function searchSessions(query, { provider, roots, limit = 10, scanLimit = 0 } = {}) {
   const needle = query.toLowerCase();
   const files = listSessionFiles({ provider, roots, limit: scanLimit });
   const hits = [];

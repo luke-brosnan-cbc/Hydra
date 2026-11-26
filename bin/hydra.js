@@ -4,12 +4,18 @@ import { writeHandoff, launchTarget } from '../src/handoff.js';
 import { watchSessions } from '../src/watch.js';
 import { addProfile, loadConfig, setProjectProfile, resolveProfileEnv, runWithProfile } from '../src/profiles.js';
 import { syncSkills } from '../src/skills.js';
+import { runHook, hooksSnippet } from '../src/hooks.js';
 
 function parseFlags(args) {
   const flags = {};
   const rest = [];
+  let passthrough = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (a === '--') {
+      passthrough = args.slice(i + 1);
+      break;
+    }
     if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = args[i + 1];
@@ -23,7 +29,7 @@ function parseFlags(args) {
       rest.push(a);
     }
   }
-  return { flags, rest };
+  return { flags, rest, passthrough };
 }
 
 function help() {
@@ -38,7 +44,9 @@ Commands:
   hydra profile add <claude|codex> <name>
   hydra profile use <claude|codex> <name>
   hydra profile run <claude|codex> [--profile <name>] [-- ...]
-  hydra sync-skills [--source <dir>] [--force]`);
+  hydra sync-skills [--source <dir>] [--force]
+  hydra hooks                      print Claude Code settings for the status line and handoff hooks
+  hydra hook <statusline|prompt|session-start>   (called by Claude Code)`);
 }
 
 async function main() {
@@ -48,7 +56,7 @@ async function main() {
     return;
   }
 
-  const { flags, rest } = parseFlags(rawArgs);
+  const { flags, rest, passthrough } = parseFlags(rawArgs);
 
   if (cmd === 'status') {
     const sessions = listSessions({
@@ -113,7 +121,7 @@ async function main() {
   }
 
   if (cmd === 'profile') {
-    const [sub, provider, name, ...extra] = rest;
+    const [sub, provider, name] = rest;
     if (sub === 'list') {
       console.log(JSON.stringify(loadConfig(), null, 2));
       return;
@@ -133,11 +141,22 @@ async function main() {
     }
     if (sub === 'run') {
       if (!provider) throw new Error('Usage: hydra profile run <claude|codex> [--profile <name>]');
-      const code = await runWithProfile(provider, flags.profile, extra, { cwd: process.cwd() });
+      const code = await runWithProfile(provider, flags.profile, passthrough,{ cwd: process.cwd() });
       process.exitCode = code;
       return;
     }
     throw new Error('Usage: hydra profile <list|add|use|run> ...');
+  }
+
+  if (cmd === 'hook') {
+    runHook(rest[0]);
+    return;
+  }
+
+  if (cmd === 'hooks') {
+    console.log("Merge this into ~/.claude/settings.json (and each Claude profile's settings.json):\n");
+    console.log(JSON.stringify(hooksSnippet(), null, 2));
+    return;
   }
 
   if (cmd === 'sync-skills') {

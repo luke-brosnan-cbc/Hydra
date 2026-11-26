@@ -28,7 +28,15 @@ export async function watchSessions({ threshold = 70, intervalMs = 5000, once = 
       console.log(`[${now}] ${marker} ${s.provider.padEnd(6)} ${s.id.slice(0, 12)}  ${String(s.pct).padStart(5)}%  ${s.title}`);
       if (s.pct >= threshold && !triggered.has(s.id)) {
         triggered.add(s.id);
-        const out = writeHandoff(s, { repoDir: s.cwd || cwd, note: `Auto-triggered at ${s.pct}% context.` });
+        const out = writeHandoff(s, {
+          repoDir: s.cwd || cwd,
+          note: `Auto-triggered at ${s.pct}% context.`,
+          keepIfNewerThan: Date.parse(s.messages[0]?.timestamp) || undefined,
+        });
+        if (!out) {
+          console.log('  -> HANDOFF.md already written during this session; left it alone.');
+          continue;
+        }
         console.log(`  -> Wrote ${out}`);
         notifyWindows('Hydra context handoff', `${s.provider} reached ${s.pct}%. Saved ${out}`);
       }

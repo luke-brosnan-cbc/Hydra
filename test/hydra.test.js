@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { parseClaudeSession, parseCodexSession, parseAgySession, searchSessions } from '../src/adapters.js';
-import { formatHandoff } from '../src/handoff.js';
+import { parseClaudeSession, parseCodexSession, parseAgySession, searchSessions, listSessionFiles } from '../src/adapters.js';
+import { formatHandoff, writeHandoff } from '../src/handoff.js';
 import { addProfile, setProjectProfile, resolveProfileEnv } from '../src/profiles.js';
 import { syncSkills } from '../src/skills.js';
 
@@ -105,5 +105,73 @@ test('syncs skills into target directories as links', () => {
   assert.ok(fs.existsSync(path.join(tgt, 'ponytail', 'SKILL.md')));
   assert.ok(fs.existsSync(path.join(tgt, 'handoff', 'SKILL.md')));
 
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('hooks: status line state, one nudge past threshold, handoff loaded at start', async () => {
+  const { statusline, promptNudge, sessionStart } = await import('../src/hooks.js');
+  const hydraHome = mkTmp();
+  const input = { session_id: 's1', cwd: hydraHome, context_window: { total_input_tokens: 150000, context_window_size: 200000, used_percentage: 75 } };
+  assert.match(statusline(input, { hydraHome }), /ctx 75%/);
+  assert.match(promptNudge({ session_id: 's1' }, { hydraHome, threshold: 70 }), /handoff skill/);
+  assert.equal(promptNudge({ session_id: 's1' }, { hydraHome, threshold: 70 }), '', 'nudges only once');
+  assert.equal(promptNudge({ session_id: 'other' }, { hydraHome }), '');
+
+  assert.equal(sessionStart({ cwd: hydraHome }), '');
+  fs.writeFileSync(path.join(hydraHome, 'HANDOFF.md'), '# HANDOFF\nnext: ship it');
+  assert.match(sessionStart({ cwd: hydraHome }), /ship it/);
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+});
+
+test('profile binding applies to subfolders', () => {
+  const hydraHome = mkTmp();
+  const repo = path.join(hydraHome, 'repo');
+  fs.mkdirSync(path.join(repo, 'src', 'deep'), { recursive: true });
+  addProfile('codex', 'personal', { hydraHome });
+  setProjectProfile('codex', 'personal', repo, { hydraHome });
+  assert.equal(resolveProfileEnv('codex', null, path.join(repo, 'src', 'deep'), { hydraHome }).profileName, 'personal');
+  assert.equal(resolveProfileEnv('codex', null, hydraHome, { hydraHome }).profileName, null);
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+});
+
+test('parsers drop injected text and subagent transcripts', () => {
+  const dir = mkTmp();
+  const codexFile = path.join(dir, 'x.jsonl');
+  const msg = (role, text) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role, content: [{ type: 'input_text', text }] } });
+  fs.writeFileSync(codexFile, [msg('developer', 'You are Codex'), msg('user', '# AGENTS.md instructions\nx'), msg('user', '<environment_context>'), msg('user', 'real question')].join('\n'));
+  assert.deepEqual(parseCodexSession(codexFile).messages.map((m) => m.text), ['real question']);
+
+  const proj = path.join(dir, 'claude', 'proj');
+  fs.mkdirSync(path.join(proj, 'abc', 'subagents'), { recursive: true });
+  const line = (text, extra = {}) => JSON.stringify({ type: 'user', sessionId: 'abc', message: { content: text }, ...extra });
+  fs.writeFileSync(path.join(proj, 'abc.jsonl'), [line('<local-command-caveat>x</local-command-caveat>', { isMeta: true }), line('<system-reminder>r</system-reminder>\nfix the bug')].join('\n'));
+  fs.writeFileSync(path.join(proj, 'abc', 'subagents', 'agent-1.jsonl'), line('subagent task'));
+  const files = listSessionFiles({ provider: 'claude', roots: { claude: path.join(dir, 'claude') } });
+  assert.equal(files.length, 1);
+  assert.equal(parseClaudeSession(files[0].filePath).title, 'fix the bug');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('auto handoff does not overwrite one written this session', () => {
+  const dir = mkTmp();
+  const session = { provider: 'claude', id: 'abc', tokens: 1, contextWindow: 10, pct: 10, messages: [{ role: 'user', text: 'go' }] };
+  fs.writeFileSync(path.join(dir, 'HANDOFF.md'), 'agent-written');
+  assert.equal(writeHandoff(session, { repoDir: dir, keepIfNewerThan: Date.now() - 60_000 }), null);
+  assert.equal(fs.readFileSync(path.join(dir, 'HANDOFF.md'), 'utf8'), 'agent-written');
+  assert.ok(writeHandoff(session, { repoDir: dir }));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('spawnAgent passes a prompt with spaces and backslashes as one argument', async () => {
+  const { spawnAgent } = await import('../src/profiles.js');
+  const dir = mkTmp();
+  const script = path.join(dir, 'argv.js');
+  fs.writeFileSync(script, 'process.stdout.write(JSON.stringify(process.argv.slice(2)))');
+  const prompt = String.raw`Read C:\my repo\HANDOFF.md and continue.`;
+  const child = spawnAgent('node', [script, prompt], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = '';
+  child.stdout.on('data', (c) => (out += c));
+  await new Promise((r) => child.on('exit', r));
+  assert.deepEqual(JSON.parse(out), [prompt]);
   fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -35,17 +35,32 @@ hydra handoff --to codex --launch
 hydra handoff <session-id> --to claude --profile work --launch
 ```
 
-Watch active sessions and write `HANDOFF.md` with a Windows notification at 70% context:
+Make Claude Code hand off by itself. Print the settings, then merge them into `~/.claude/settings.json` and into the `settings.json` of each Claude profile:
+
+```powershell
+hydra hooks
+```
+
+They add three things:
+
+1. A status line that shows the real context use and saves it to `~/.hydra/state`. `hydra status` and `hydra watch` then use the real number for Claude.
+2. A `UserPromptSubmit` hook. When context passes 70%, it tells the agent once to write `HANDOFF.md` with the `handoff` skill. Set `HYDRA_THRESHOLD` to change the limit.
+3. A `SessionStart` hook. A new or cleared session in the same folder loads a `HANDOFF.md` that is less than 72 hours old.
+
+Hydra adds `HANDOFF.md` to `.git/info/exclude`, so the file does not show up in commits.
+
+For Codex and Antigravity, which have no hooks here, use `watch`. Watch active sessions and write `HANDOFF.md` with a Windows notification at 70% context:
 
 ```powershell
 hydra watch --threshold 70
 ```
 
-Create isolated account profiles that use native logins (`CLAUDE_CONFIG_DIR` and `CODEX_HOME`) and bind them to a repo:
+Create isolated account profiles that use native logins (`CLAUDE_CONFIG_DIR` and `CODEX_HOME`) and bind them to a repo. The binding also covers its subfolders:
 
 ```powershell
 hydra profile add claude work
 hydra profile run claude --profile work
+hydra profile run claude --profile work -- --resume
 hydra profile use claude work
 ```
 
@@ -55,7 +70,7 @@ Link skills from `~/.agents/skills` into `~/.claude/skills`, `~/.codex/skills`, 
 hydra sync-skills
 ```
 
-Pass `--force` if you want to replace existing non-symlink skill copies in `~/.claude/skills`.
+`--force` replaces a folder that is in the way. Hydra renames the old folder to `<name>.bak-<time>` and does not delete it.
 
 ## Tests
 

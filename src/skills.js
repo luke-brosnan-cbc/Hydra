@@ -7,17 +7,29 @@ const SKIP_DIRS = new Set(['.trash', '.system', '.git', 'node_modules']);
 
 const HANDOFF_SKILL_MD = `---
 name: handoff
-description: Write HANDOFF.md for the current session so another agent or fresh session can continue cleanly.
+description: Write HANDOFF.md so a fresh session (Claude, Codex or Antigravity) can continue the work. Use when the user asks for a handoff, or when a [hydra] message says context is high.
 ---
 
 # Handoff
 
-When the user asks for a handoff or context is near 70%:
+Write \`HANDOFF.md\` in the repository root. Be specific. The next agent has none of your context.
 
-1. Summarize the original objective, key decisions, files changed, current git status, and the exact next action.
-2. Write or update \`HANDOFF.md\` in the repository root.
-3. Tell the user the file path and that they can continue in Claude, Codex, or Antigravity via \`hydra handoff --to <agent> --launch\`.
+1. **Objective**: what the user wants, in their words.
+2. **Done**: what works now, and how you checked it (tests run, results).
+3. **Decisions**: each choice made and why, so the next agent does not undo it.
+4. **Failed approaches**: what you tried that did not work, and why.
+5. **Files**: each file changed, one line on what changed.
+6. **Open problems**: known bugs and unknowns.
+7. **Next step**: the exact next action, then the remaining tasks in order.
+
+Then tell the user the path. A new Claude session in this folder loads it automatically. For another agent: \`hydra handoff --to codex --launch\`.
 `;
+
+function samePath(a, b) {
+  // Junction targets can come back as \\?\C:\...\ on Windows.
+  const norm = (p) => path.resolve(p.replace(/^\\\\\?\\/, '')).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? norm(a).toLowerCase() === norm(b).toLowerCase() : norm(a) === norm(b);
+}
 
 export function ensureHandoffSkill(sourceDir) {
   const skillDir = path.join(sourceDir, 'handoff');
@@ -78,14 +90,22 @@ export function syncSkills({
 
       if (stat) {
         if (stat.isSymbolicLink()) {
-          results.push({ target: dest, status: 'linked' });
-          continue;
-        }
-        if (!force) {
+          if (samePath(fs.readlinkSync(dest), src)) {
+            results.push({ target: dest, status: 'linked' });
+            continue;
+          }
+          if (!force) {
+            results.push({ target: dest, status: 'skipped-other-link' });
+            continue;
+          }
+          fs.unlinkSync(dest); // removes only the link, never the folder it points to
+        } else if (!force) {
           results.push({ target: dest, status: 'skipped-existing' });
           continue;
+        } else {
+          // Keep the user's real copy instead of deleting it.
+          fs.renameSync(dest, `${dest}.bak-${Date.now()}`);
         }
-        fs.rmSync(dest, { recursive: true, force: true });
       }
 
       fs.symlinkSync(src, dest, linkType);

@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
+import { spawnAgent } from './profiles.js';
 
 function gitInfo(repoDir) {
   try {
@@ -51,6 +52,10 @@ export function formatHandoff(session, { repoDir, note = '' } = {}) {
     lines.push('```', '');
   }
 
+  if (session.filesTouched?.length) {
+    lines.push('## Files the agent edited', '', ...session.filesTouched.map((f) => `- \`${f}\``), '');
+  }
+
   if (note) {
     lines.push('## Handoff note', '', note, '');
   }
@@ -66,11 +71,32 @@ export function formatHandoff(session, { repoDir, note = '' } = {}) {
   return lines.join('\n');
 }
 
-export function writeHandoff(session, { repoDir, note = '' } = {}) {
+// Keep HANDOFF.md out of commits without touching the repo's tracked .gitignore.
+function excludeFromGit(repoDir) {
+  try {
+    const rel = execFileSync('git', ['rev-parse', '--git-path', 'info/exclude'], { cwd: repoDir, encoding: 'utf8' }).trim();
+    const file = path.resolve(repoDir, rel);
+    const current = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    if (!/^\/?HANDOFF\.md$/m.test(current)) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, `${current && !current.endsWith('\n') ? '\n' : ''}HANDOFF.md\n`);
+    }
+  } catch {
+    // Not a git repo.
+  }
+}
+
+// Returns null when `keepIfNewerThan` (ms) is set and HANDOFF.md was written after it,
+// so an automatic handoff never overwrites one the agent wrote during this session.
+export function writeHandoff(session, { repoDir, note = '', keepIfNewerThan } = {}) {
   const targetDir = repoDir || session.cwd || process.cwd();
   const outPath = path.join(targetDir, 'HANDOFF.md');
+  if (keepIfNewerThan && fs.existsSync(outPath) && fs.statSync(outPath).mtimeMs >= keepIfNewerThan) {
+    return null;
+  }
   const content = formatHandoff(session, { repoDir: targetDir, note });
   fs.writeFileSync(outPath, content, 'utf8');
+  excludeFromGit(targetDir);
   return outPath;
 }
 
@@ -129,11 +155,6 @@ export async function launchTarget(target, handoffPath, { cwd = process.cwd(), e
   }
 
   const cmd = target === 'codex' ? 'codex' : 'claude';
-  const child = spawn(cmd, [prompt], {
-    cwd,
-    env,
-    stdio: 'inherit',
-    shell: process.platform === 'win32',
-  });
+  const child = spawnAgent(cmd, [prompt], { cwd, env, stdio: 'inherit' });
   await new Promise((resolve) => child.on('exit', resolve));
 }
