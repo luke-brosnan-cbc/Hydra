@@ -7,6 +7,7 @@ import { resolveTarget } from './route.js';
 import { readUsage, loadOf } from './usage.js';
 import { listSessions } from './adapters.js';
 import { writeHandoff } from './handoff.js';
+import { hostAgent, MENU } from './host.js';
 
 export const HANDOFF_PROMPT =
   'Continue the task in HANDOFF.md, written by the previous session. Check it against the current git state first.';
@@ -89,6 +90,30 @@ export function requestSwitch(req, signalFile = process.env.HYDRA_SIGNAL) {
   fs.writeFileSync(signalFile, JSON.stringify(req));
 }
 
+// Hydra's bar under a hosted agent: agent, account, model, effort and usage, in the agent's colour.
+const BAR_COLORS = { claude: ['217;119;87', '0;0;0'], codex: ['229;231;235', '0;0;0'], agy: ['66;133;244', '255;255;255'] };
+let usageCache = { key: '', at: 0, text: '' };
+function usageText(target, cfg) {
+  const key = `${target.agent}/${target.account}`;
+  if (usageCache.key !== key || Date.now() - usageCache.at > 10000) {
+    const u = readUsage(target.agent, target.account, { cfg });
+    const now = Date.now() / 1000;
+    const text = (u?.windows || []).map((w) => `${w.label} ${w.resetsAt && w.resetsAt < now ? 0 : Math.round(w.usedPct)}%`).join(' ');
+    usageCache = { key, at: Date.now(), text };
+  }
+  return usageCache.text;
+}
+export function barText(target, cols, menu, cfg) {
+  const [bg, fg] = BAR_COLORS[target.agent] || ['80;80;80', '255;255;255'];
+  const plain = menu
+    ? ` HYDRA  switch: ${MENU.map(([k, , label]) => `[${k}] ${label}`).join('  ')}  [h] home  · other key cancels`
+    : ` HYDRA  ${[target.agent, target.account, target.model || 'default model', target.effort].filter(Boolean).join(' · ')}   ${usageText(target, cfg)}`;
+  const hint = menu ? '' : 'Ctrl+] switch ';
+  const room = Math.max(0, cols - hint.length);
+  const line = plain.length > room ? plain.slice(0, room) : plain.padEnd(room);
+  return `\x1b[48;2;${bg}m\x1b[38;2;${fg}m\x1b[1m${line.slice(0, 7)}\x1b[22m${line.slice(7)}${hint}`;
+}
+
 function killTree(child) {
   if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
   else child.kill('SIGTERM');
@@ -135,14 +160,19 @@ function ensureHandoff(target, cwd, startedMs) {
 }
 
 // Run agents one after another until one exits without asking for a switch.
-export async function supervise(first, { cwd = process.cwd(), prompt = '', resume = null, cfg = loadConfig(), hydraHome = getHydraHome(), log = console.log, build = buildLaunch } = {}) {
+// host: run the agent inside Hydra's own terminal with Hydra's bar (default when attached to a terminal).
+export async function supervise(first, { cwd = process.cwd(), prompt = '', resume = null, cfg = loadConfig(), hydraHome = getHydraHome(), log = console.log, build = buildLaunch, host = Boolean(process.stdout.isTTY && process.stdin.isTTY) } = {}) {
   let target = first;
   while (target) {
     const started = Date.now();
     const signalFile = path.join(hydraHome, 'run', `${process.pid}-${started}.json`);
     fs.mkdirSync(path.dirname(signalFile), { recursive: true });
     const { cmd, args, env } = build(target, { prompt, resume, cfg, hydraHome });
-    const child = spawnAgent(cmd, args, { cwd, env: { ...env, HYDRA_SIGNAL: signalFile }, stdio: 'inherit' });
+    const agentEnv = { ...env, HYDRA_SIGNAL: signalFile };
+    const current = target;
+    const child = host
+      ? hostAgent({ cmd, args, cwd, env: agentEnv, bar: (cols, menu) => barText(current, cols, menu, cfg) })
+      : spawnAgent(cmd, args, { cwd, env: agentEnv, stdio: 'inherit' });
     const req = await waitForExitOrSignal(child, signalFile);
     if (!req) return target;
     await new Promise((r) => setTimeout(r, 300)); // let the agent's last tool call finish writing

@@ -35,6 +35,17 @@ Run `hydra` in a project folder.
 - Press the down arrow to pick a recent session from any agent or account. Enter resumes it natively. `h` hands it off to the agent in the pickers.
 - The usage panel shows the 5-hour and weekly use of each account.
 
+The agent runs inside Hydra. The bottom row of the terminal is the Hydra bar, in the agent's colour. It shows the agent, account, model, effort and usage. Press Ctrl+] to open the switch menu:
+
+| Key | Result |
+|---|---|
+| `c`, `x`, `a` | Switch to Claude, Codex or Antigravity. |
+| `n` | Switch to the account with the most usage left. |
+| `f` | Continue in a fresh session. |
+| `h` | Stop the agent and go back to the home screen. |
+
+For a switch, Hydra types a request into the agent. The agent writes `HANDOFF.md` and runs `hydra switch`. Then Hydra starts the next agent below the same bar.
+
 When the agent exits, you return to the home screen. Esc quits.
 
 The hydra on the left shows the selected agent. It is orange with a starburst on its chest for Claude, white with a knot for Codex, and blue with a star for Antigravity. Before you choose an agent, it shows a moving gradient. A terminal 107 columns or wider shows the large hydra. A narrower one, such as an editor panel, shows a small hydra. Below 81 columns, only a wordmark shows.

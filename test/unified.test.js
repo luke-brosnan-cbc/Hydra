@@ -164,3 +164,32 @@ test('hydra emblem has a version per agent, all the same size', async () => {
     assert.notDeepEqual(EMBLEM[k], EMBLEM.none, k);
   }
 });
+
+test('host runs the agent in a pseudo-terminal, draws the bar and sends switch requests', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { hostAgent } = await import('../src/host.js');
+  const dir = mkTmp();
+  const agentJs = path.join(dir, 'agent.js');
+  // Fake agent: prints a banner, echoes what it receives, exits on "quit".
+  fs.writeFileSync(agentJs, [
+    "process.stdout.write('AGENT READY\\n');",
+    "process.stdin.setRawMode && process.stdin.setRawMode(true);",
+    "let got = '';",
+    "process.stdin.on('data', (d) => { got += d; process.stdout.write('GOT:' + d + '\\n'); if (got.includes('quit')) process.exit(0); });",
+  ].join('\n'));
+  let screen = '';
+  const stdout = Object.assign(new EventEmitter(), { columns: 100, rows: 20, write: (s) => { screen += s; return true; } });
+  const stdin = Object.assign(new EventEmitter(), { isTTY: false, resume() {}, pause() {} });
+  const child = hostAgent({ cmd: 'node', args: [agentJs], cwd: dir, env: process.env, stdin, stdout, bar: (cols, menu) => (menu ? 'MENU-BAR' : 'HYDRA-BAR') });
+  const exited = new Promise((r) => child.on('exit', r));
+  const until = async (re) => { for (let i = 0; i < 100 && !re.test(screen); i++) await new Promise((r) => setTimeout(r, 50)); assert.match(screen, re); };
+  await until(/AGENT READY/);
+  await until(/HYDRA-BAR/);
+  stdin.emit('data', Buffer.from('\x1d'));
+  await until(/MENU-BAR/);
+  stdin.emit('data', Buffer.from('x'));
+  await until(/GOT:.*hydra switch codex/);
+  stdin.emit('data', Buffer.from('quit'));
+  await exited;
+  fs.rmSync(dir, { recursive: true, force: true });
+});
