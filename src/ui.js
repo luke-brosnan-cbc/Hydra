@@ -4,6 +4,7 @@ import { AGENTS, loadConfig, listAccounts } from './profiles.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, loadOf } from './usage.js';
 import { listSessions } from './adapters.js';
+import { hydraCells, W, H } from './logo.js';
 
 const h = React.createElement;
 
@@ -49,104 +50,38 @@ function Logo() {
         h(Text, { key: col, color: GRADIENT[(col + row + t) % GRADIENT.length] }, ch)))));
 }
 
-// Three heads on one body, converted to braille (2x4 dots per character) from a density ASCII drawing.
-export const HYDRA = [
-  '                  ⡀     ⣠⣶⣿⣿⣿⣿⡶⠃',
-  '           ⣤⣄⣰⣶⣛⣛⣿⣿⣁⡲⣤⡀⢐⣿⣿⣿⡿⢿⣿⠁ ⣀⣤⠴⢤⣶⣶⣶⣆⣤⡤',
-  '             ⢸⣿⠯⠛⠋⠉⢻⣿⣿⣷⡀⢻⣿⣿⠓  ⢀⣾⣿⣿⡿⠟⠛⠛⠿⣿⣶⣿⣿⠿⠶⠄',
-  '               ⢀⣠⣶⣟⣩⣥⣶⣾⣭⣵⣿⣿⣷⣤⡀⠸⣿⣿⣿⣶⣿⣿⣟⠲⣤  ⠉⠑',
-  '           ⢠⣶⣆⣿⣿⣿⣿⡿⠛⣿⣿⣿⣿⣿⣮⢻⣿⣿⣷⡄⢸⣿⣿⡿⠟⠙⣿⣧⣿⣧⠄⣀',
-  '              ⣹⣿⠟⠋  ⠘⠿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣁⠄ ⠙⠻⣿⣿⣿⣿⡶⠾⠤',
-  '      ⣀⣀⡤⠤⠔⠂    ⣀⣀⡤⢀⣠⣄⡈⣻⣿⣿⣿⣷⡹⠿⠁⠻⣿⣿⠋     ⠉⠻⢿⠤',
-  '     ⠘⢷⣧⣤⢤⣶⣶⣶⣶⣶⣾⣿⣿⣧⣽⣿⣿⣿⣿⣿⣿⣿⣿⡛  ⢀⣿⣧⣤⣤⣤⣤⡤⣤⣀',
-  '     ⢠⣾⣿⣿⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠿⣿⣿⣿⣿⣿⣿⣿⣉⢁⣴⣾⣿⣿⣿⣿⣛⣛⣛⣿⣭⣾⣿⡆',
-  '     ⠈⠻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶⣶⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠿⠿⠛⠁',
-  '        ⠉⠉⠛⠛⠛⠛⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠟⠛⠛⠋',
-  '                 H  Y  D  R  A',
-];
-// Symbols etched out of the body for the selected agent, as dot masks ('#' clears a dot).
-const SYMBOLS = {
-  claude: [ // starburst
-    '......#......',
-    '.#....#....#.',
-    '..#...#...#..',
-    '...#..#..#...',
-    '....#.#.#....',
-    '######.######',
-    '....#.#.#....',
-    '...#..#..#...',
-    '..#...#...#..',
-    '.#....#....#.',
-    '......#......',
-  ],
-  codex: [ // terminal prompt
-    '##...........',
-    '.##..........',
-    '..##.........',
-    '...##........',
-    '..##.........',
-    '.##..........',
-    '##...........',
-    '.............',
-    '......#######',
-    '......#######',
-  ],
-  agy: [ // four-point star
-    '......#......',
-    '......#......',
-    '.....###.....',
-    '....#####....',
-    '..#########..',
-    '#############',
-    '..#########..',
-    '....#####....',
-    '.....###.....',
-    '......#......',
-    '......#......',
-  ],
-};
-const THEME = { claude: '#d97757', codex: '#f3f4f6', agy: '#4285f4' };
-const SYMBOL_AT = { x: 34, y: 29 }; // top-left dot of the symbol, inside the solid part of the body
-
-// Braille bit for the dot at (dx 0-1, dy 0-3) inside one character.
-const BIT = [[1, 8], [2, 16], [4, 32], [64, 128]];
-export function etch(art, mask, { x, y } = SYMBOL_AT) {
-  const out = art.map((l) => [...l]);
-  mask.forEach((line, my) => [...line].forEach((m, mx) => {
-    if (m !== '#') return;
-    const [dx, dy] = [x + mx, y + my];
-    const row = out[dy >> 2];
-    const ch = row?.[dx >> 1];
-    if (!ch || ch < '\u2800' || ch > '\u28ff') return;
-    const bits = (ch.charCodeAt(0) - 0x2800) & ~BIT[dy & 3][dx & 1];
-    row[dx >> 1] = String.fromCharCode(0x2800 + bits);
-  }));
-  return out.map((r) => r.join(''));
-}
+const THEME = { claude: '#d97757', codex: '#e5e7eb', agy: '#4285f4' };
+const LOGO_INK = { claude: '#ffffff', codex: '#111827', agy: '#ffffff' };
+const EYE = '#fde047';
+export const HYDRA_ROWS = H / 2 + 1; // pixel rows in pairs, plus the wordmark
 
 // The hydra rises row by row on opening, then stays. With no agent chosen it shimmers in the Hydra gradient.
-// With an agent chosen (route or manual pick) it takes that agent's colour and symbol.
+// With an agent chosen (route or manual pick) it takes that agent's colour and logo.
 export function Hydra({ active }) {
-  const rows = HYDRA.length;
   const [t, setT] = useState(0);
   useEffect(() => {
     const id = setInterval(() => setT((v) => v + 1), 90);
     return () => clearInterval(id);
   }, []);
-  const rise = Math.min(t, rows);
-  const art = active ? etch(HYDRA, SYMBOLS[active]) : HYDRA;
-  return h(Box, { flexDirection: 'column' }, art.map((line, row) => {
-    if (row < rows - rise) return h(Text, { key: row }, ' ');
-    if (active) return h(Text, { key: row, color: THEME[active], bold: row === rows - 1 }, line);
+  const cells = useMemo(() => hydraCells(active), [active]);
+  const paint = (v, x) => (!v ? undefined : v === 3 ? EYE : v === 2 ? LOGO_INK[active] : active ? THEME[active] : GRADIENT[(x + t) % GRADIENT.length]);
+  const rise = Math.min(t, cells.length + 1);
+  const lines = cells.map((row, y) => {
+    if (y < cells.length - rise) return h(Text, { key: y }, ' ');
+    // Merge neighbouring cells with the same colours into one Text.
     const runs = [];
-    [...line].forEach((ch, col) => {
-      const color = GRADIENT[(col + row + t) % GRADIENT.length];
+    row.forEach((c, x) => {
+      const fg = paint(c.top, x);
+      const bg = paint(c.bottom, x);
       const last = runs[runs.length - 1];
-      if (last && last.color === color) last.text += ch;
-      else runs.push({ color, text: ch });
+      if (last && last.fg === fg && last.bg === bg) last.text += c.ch;
+      else runs.push({ fg, bg, text: c.ch });
     });
-    return h(Text, { key: row, bold: row === rows - 1 }, runs.map((r, i) => h(Text, { key: i, color: r.color }, r.text)));
-  }));
+    return h(Text, { key: y }, runs.map((r, i) => h(Text, { key: i, color: r.fg, backgroundColor: r.bg }, r.text)));
+  });
+  const word = 'H  Y  D  R  A';
+  lines.push(h(Text, { key: 'w', bold: true, color: active ? THEME[active] : GRADIENT[t % GRADIENT.length] }, `${' '.repeat((W - word.length) >> 1)}${word}`));
+  return h(Box, { flexDirection: 'column' }, lines);
 }
 
 function Bar({ pct, width = 10 }) {
@@ -185,8 +120,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const { stdout } = useStdout();
   const columns = stdout?.columns || 100;
   // The full hydra needs room. Short or narrow terminals get the small wordmark.
-  const big = columns >= 96 && (stdout?.rows ?? 40) >= 30;
-  const menuTop = (big ? HYDRA.length : LOGO.length) + 2; // first menu item row, below the menu's top border
+  const big = columns >= 112 && (stdout?.rows ?? 40) >= 30;
+  const menuTop = (big ? HYDRA_ROWS : LOGO.length) + 2; // first menu item row, below the menu's top border
   const [prompt, setPrompt] = useState('');
   const [override, setOverride] = useState({});
   const [focus, setFocus] = useState('prompt'); // prompt | chips | menu | sessions
