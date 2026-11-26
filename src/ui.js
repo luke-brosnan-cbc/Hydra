@@ -36,6 +36,7 @@ export function chipColumns(labels, columns) {
   });
 }
 
+// Small wordmark for short or narrow terminals.
 function Logo() {
   const [t, setT] = useState(0);
   useEffect(() => {
@@ -46,6 +47,70 @@ function Logo() {
     LOGO.map((line, row) =>
       h(Text, { key: row }, [...line].map((ch, col) =>
         h(Text, { key: col, color: GRADIENT[(col + row + t) % GRADIENT.length] }, ch)))));
+}
+
+// Three heads on one body: Claude (left), OpenAI/Codex (middle), Gemini/Antigravity (right).
+export const HYDRA = [
+  '     ✻                 ◎                 ✦',
+  '   ▄▄▄▄▄           ▄▄▄▄▄▄▄           ▄▄▄▄▄',
+  ' ▄▀▀  ● █         █ ●   ● █         █ ●  ▀▀▄',
+  ' ▀▀▀▄▄▄▄▀          ▀▄▄▄▄▄▀          ▀▄▄▄▄▀▀▀',
+  '       ▀█▄            ██            ▄█▀',
+  '         ▀█▄          ██          ▄█▀',
+  '           ▀██▄▄      ██      ▄▄██▀',
+  '              ▀▀██████████████▀▀',
+  '                ▄█▀        ▀█▄',
+  '                   H Y D R A',
+];
+const BODY_ROW = 7;
+const headOf = (row, col) => (row >= BODY_ROW ? null : col < 18 ? 'claude' : col < 28 ? 'codex' : 'agy');
+
+function cellColor(row, col, active) {
+  const head = headOf(row, col);
+  if (!head) return GRADIENT[col % GRADIENT.length];
+  if (head !== active) return '#4b5563';
+  if (head === 'agy') return col < 38 ? '#4285f4' : '#9b72cb'; // Gemini blue to purple
+  return AGENT_COLOR[head];
+}
+
+// The hydra rises row by row on opening, then the eyes open. After that the selected agent's head blinks now and then.
+function Hydra({ active }) {
+  const rows = HYDRA.length;
+  const [rise, setRise] = useState(0);
+  const [blink, setBlink] = useState(true);
+  useEffect(() => {
+    let r = 0;
+    const id = setInterval(() => {
+      setRise(++r);
+      if (r >= rows) {
+        clearInterval(id);
+        setTimeout(() => setBlink(false), 200);
+      }
+    }, 70);
+    return () => clearInterval(id);
+  }, []);
+  useEffect(() => {
+    const id = setInterval(() => {
+      setBlink(true);
+      setTimeout(() => setBlink(false), 160);
+    }, 4000);
+    return () => clearInterval(id);
+  }, []);
+
+  const rising = rise < rows;
+  return h(Box, { flexDirection: 'column' }, HYDRA.map((line, row) => {
+    if (row < rows - rise) return h(Text, { key: row }, ' ');
+    // Merge neighbouring cells of the same colour into one Text.
+    const runs = [];
+    [...line].forEach((ch, col) => {
+      const closed = ch === '●' && (rising || (blink && headOf(row, col) === active));
+      const color = row === rows - 1 ? GRADIENT[(col + rise) % GRADIENT.length] : cellColor(row, col, active);
+      const last = runs[runs.length - 1];
+      if (last && last.color === color) last.text += closed ? '─' : ch;
+      else runs.push({ color, text: closed ? '─' : ch });
+    });
+    return h(Text, { key: row, bold: row === rows - 1 }, runs.map((r, i) => h(Text, { key: i, color: r.color }, r.text)));
+  }));
 }
 
 function Bar({ pct, width = 10 }) {
@@ -83,6 +148,9 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const { exit } = useApp();
   const { stdout } = useStdout();
   const columns = stdout?.columns || 100;
+  // The full hydra needs room. Short or narrow terminals get the small wordmark.
+  const big = columns >= 90 && (stdout?.rows ?? 40) >= 30;
+  const menuTop = (big ? HYDRA.length : LOGO.length) + 2; // first menu item row, below the menu's top border
   const [prompt, setPrompt] = useState('');
   const [override, setOverride] = useState({});
   const [focus, setFocus] = useState('prompt'); // prompt | chips | menu | sessions
@@ -123,8 +191,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
         setChip(hit);
         setMenuIdx(0);
         setFocus('menu');
-      } else if (focus === 'menu' && m.y >= 5 && m.y < 5 + options(CHIPS[chip]).length) {
-        choose(CHIPS[chip], options(CHIPS[chip])[m.y - 5]);
+      } else if (focus === 'menu' && m.y >= menuTop && m.y < menuTop + options(CHIPS[chip]).length) {
+        choose(CHIPS[chip], options(CHIPS[chip])[m.y - menuTop]);
       }
     }
     if (parseMouse(input).length) return;
@@ -181,7 +249,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
 
   return h(Box, { flexDirection: 'column', paddingX: 1, width: columns },
     h(Box, { justifyContent: 'space-between' },
-      h(Logo),
+      big ? h(Hydra, { active: target.agent }) : h(Logo),
       h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
         chipBar,
         h(Text, { dimColor: true }, route ? `route: ${route.name}` : Object.keys(override).length ? 'manual' : 'from config'),
