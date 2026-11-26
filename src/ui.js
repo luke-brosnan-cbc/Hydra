@@ -64,33 +64,83 @@ export const HYDRA = [
   '        ⠉⠉⠛⠛⠛⠛⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠟⠛⠛⠋',
   '                 H  Y  D  R  A',
 ];
-const HEAD_ROWS = 3;
-// Top rows hold the heads: Claude (left), OpenAI/Codex (middle), Gemini/Antigravity (right).
-const headOf = (row, col) => (row >= HEAD_ROWS ? null : col < 24 ? 'claude' : col <= 30 ? 'codex' : 'agy');
+// Symbols etched out of the body for the selected agent, as dot masks ('#' clears a dot).
+const SYMBOLS = {
+  claude: [ // starburst
+    '......#......',
+    '.#....#....#.',
+    '..#...#...#..',
+    '...#..#..#...',
+    '....#.#.#....',
+    '######.######',
+    '....#.#.#....',
+    '...#..#..#...',
+    '..#...#...#..',
+    '.#....#....#.',
+    '......#......',
+  ],
+  codex: [ // terminal prompt
+    '##...........',
+    '.##..........',
+    '..##.........',
+    '...##........',
+    '..##.........',
+    '.##..........',
+    '##...........',
+    '.............',
+    '......#######',
+    '......#######',
+  ],
+  agy: [ // four-point star
+    '......#......',
+    '......#......',
+    '.....###.....',
+    '....#####....',
+    '..#########..',
+    '#############',
+    '..#########..',
+    '....#####....',
+    '.....###.....',
+    '......#......',
+    '......#......',
+  ],
+};
+const THEME = { claude: '#d97757', codex: '#f3f4f6', agy: '#4285f4' };
+const SYMBOL_AT = { x: 34, y: 29 }; // top-left dot of the symbol, inside the solid part of the body
 
-function cellColor(row, col, active, t) {
-  const head = headOf(row, col);
-  if (!head) return GRADIENT[(col + row + t) % GRADIENT.length];
-  if (head !== active) return '#6b7280';
-  if (head === 'agy') return col < 38 ? '#4285f4' : '#9b72cb'; // Gemini blue to purple
-  return AGENT_COLOR[head];
+// Braille bit for the dot at (dx 0-1, dy 0-3) inside one character.
+const BIT = [[1, 8], [2, 16], [4, 32], [64, 128]];
+export function etch(art, mask, { x, y } = SYMBOL_AT) {
+  const out = art.map((l) => [...l]);
+  mask.forEach((line, my) => [...line].forEach((m, mx) => {
+    if (m !== '#') return;
+    const [dx, dy] = [x + mx, y + my];
+    const row = out[dy >> 2];
+    const ch = row?.[dx >> 1];
+    if (!ch || ch < '\u2800' || ch > '\u28ff') return;
+    const bits = (ch.charCodeAt(0) - 0x2800) & ~BIT[dy & 3][dx & 1];
+    row[dx >> 1] = String.fromCharCode(0x2800 + bits);
+  }));
+  return out.map((r) => r.join(''));
 }
 
-// The hydra rises row by row on opening, then stays. The selected agent's head is lit and the body shimmers.
+// The hydra rises row by row on opening, then stays. With no agent chosen it shimmers in the Hydra gradient.
+// With an agent chosen (route or manual pick) it takes that agent's colour and symbol.
 export function Hydra({ active }) {
   const rows = HYDRA.length;
   const [t, setT] = useState(0);
   useEffect(() => {
-    const id = setInterval(() => setT((v) => (v < rows + 24 ? v + 1 : v)), 70);
+    const id = setInterval(() => setT((v) => v + 1), 90);
     return () => clearInterval(id);
   }, []);
   const rise = Math.min(t, rows);
-  return h(Box, { flexDirection: 'column' }, HYDRA.map((line, row) => {
+  const art = active ? etch(HYDRA, SYMBOLS[active]) : HYDRA;
+  return h(Box, { flexDirection: 'column' }, art.map((line, row) => {
     if (row < rows - rise) return h(Text, { key: row }, ' ');
-    // Merge neighbouring cells of the same colour into one Text.
+    if (active) return h(Text, { key: row, color: THEME[active], bold: row === rows - 1 }, line);
     const runs = [];
     [...line].forEach((ch, col) => {
-      const color = cellColor(row, col, active, t);
+      const color = GRADIENT[(col + row + t) % GRADIENT.length];
       const last = runs[runs.length - 1];
       if (last && last.color === color) last.text += ch;
       else runs.push({ color, text: ch });
@@ -235,7 +285,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
 
   return h(Box, { flexDirection: 'column', paddingX: 1, width: columns },
     h(Box, { justifyContent: 'space-between' },
-      big ? h(Hydra, { active: target.agent }) : h(Logo),
+      big ? h(Hydra, { active: override.agent || route?.agent || null }) : h(Logo),
       h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
         chipBar,
         h(Text, { dimColor: true }, route ? `route: ${route.name}` : Object.keys(override).length ? 'manual' : 'from config'),
