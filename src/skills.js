@@ -98,7 +98,7 @@ export function syncSkills({
 
   const skillDirs = fs
     .readdirSync(source, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && !SKIP_DIRS.has(d.name))
+    .filter((d) => d.isDirectory() && !SKIP_DIRS.has(d.name) && fs.existsSync(path.join(source, d.name, 'SKILL.md')))
     .map((d) => d.name);
 
   const results = [];
