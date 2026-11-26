@@ -1,76 +1,124 @@
 # Hydra
 
-Hydra is a small Node CLI that connects your local Claude Code, Codex, and Antigravity sessions. It reads their native transcript files, writes `HANDOFF.md` checkpoints before context fills up, searches across all three histories, isolates multiple accounts per project, and links shared skills from one folder.
+Hydra is one front end for Claude Code, Codex and Antigravity (`agy`), across all your accounts. It starts the real agents, unchanged. When a task should move, Hydra writes a handoff, ends the agent and starts the next one with the handoff loaded. The next one can be another agent, another account, another model or a fresh session.
+
+Hydra hands off before the context gets large and turns off auto-compaction. A long context makes every turn cost more, so this keeps token use down.
 
 ## Requirements
 
 - Node.js 20 or newer
-- Local installs of `claude`, `codex`, or `agy`
+- `claude`, `codex` or `agy` on your PATH
 
 ## Install
 
 ```powershell
 cd C:\dev\Hydra
+npm install
 npm link
 ```
 
-## Commands
+If PowerShell blocks `hydra.ps1`, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, or use `hydra.cmd`.
 
-Show recent sessions and context usage across all three agents:
-
-```powershell
-hydra status
-```
-
-Search past conversations from Claude, Codex, and Antigravity:
+Then do these two steps once:
 
 ```powershell
-hydra search "rust inference"
+hydra hooks         # print the Claude Code settings, then merge them into ~/.claude/settings.json
+hydra sync-skills   # install the handoff and hydra-switch skills for every agent and account
 ```
 
-Write `HANDOFF.md` from the latest session and launch another agent with it:
+## The home screen
+
+Run `hydra` in a project folder.
+
+- The top right shows four pickers: agent, account, model and effort. Hydra fills them from your config and from the route that matches your prompt. To change one, click it, or press Tab, use the arrow keys and press Enter. Ctrl+R resets the pickers to automatic.
+- Type a task and press Enter. Hydra starts the chosen agent with that prompt.
+- Press the down arrow to pick a recent session from any agent or account. Enter resumes it natively. `h` hands it off to the agent in the pickers.
+- The usage panel shows the 5-hour and weekly use of each account.
+
+When the agent exits, you return to the home screen. Esc quits.
+
+To skip the home screen, name the agent:
 
 ```powershell
-hydra handoff --to codex --launch
-hydra handoff <session-id> --to claude --profile work --launch
+hydra claude "fix the login bug" --account work --model opus --effort high
+hydra codex
+hydra agy --account auto
 ```
 
-Make Claude Code hand off by itself. Print the settings, then merge them into `~/.claude/settings.json` and into the `settings.json` of each Claude profile:
+## Switching in the middle of a task
 
-```powershell
-hydra hooks
-```
+Ask the agent to switch, for example "switch to codex" or "use another account". The `hydra-switch` skill tells it to write `HANDOFF.md` and then run one command:
 
-They add three things:
+| Command | Result |
+|---|---|
+| `hydra switch codex` | Continue in another agent (`claude`, `codex`, `agy`). |
+| `hydra switch next` | Continue on the account of the same agent with the most usage left. |
+| `hydra switch fresh` | Continue in a new session on the same agent and account. |
+| `hydra switch writing` | Continue with the agent, model and effort of a route. |
 
-1. A status line that shows the real context use and saves it to `~/.hydra/state`. `hydra status` and `hydra watch` then use the real number for Claude.
-2. A `UserPromptSubmit` hook. When context passes 70%, it tells the agent once to write `HANDOFF.md` with the `handoff` skill. Set `HYDRA_THRESHOLD` to change the limit.
-3. A `SessionStart` hook. A new or cleared session in the same folder loads a `HANDOFF.md` that is less than 72 hours old.
+Hydra then ends that agent and starts the next one with the prompt "Continue the task in HANDOFF.md". If the agent did not write a handoff, Hydra writes a basic one from the transcript.
+
+Switching only works for agents that Hydra started. An agent started directly with `claude` cannot switch.
+
+## Automatic handoffs (Claude Code)
+
+The hooks from `hydra hooks` do this in every Claude session:
+
+1. The status line shows model, folder, context use, account, 5-hour and weekly use, and a route hint. Hydra saves these numbers for the account picker.
+2. At 70% context, Claude gets one message to write `HANDOFF.md` and run `hydra switch fresh`. Set `HYDRA_THRESHOLD` to change the limit.
+3. At 90% account usage, Claude gets one message to write `HANDOFF.md` and run `hydra switch next`.
+4. A new session loads a `HANDOFF.md` that is less than 72 hours old.
+5. A Windows notification appears when Claude needs permission or waits for input.
+
+Hydra starts Claude with `autoCompactEnabled: false`. Extra accounts get the status line and hooks of your main account. Codex and Antigravity have no hooks here. For them, `hydra watch` writes a handoff at 70% context.
 
 Hydra adds `HANDOFF.md` to `.git/info/exclude`, so the file does not show up in commits.
 
-For Codex and Antigravity, which have no hooks here, use `watch`. Watch active sessions and write `HANDOFF.md` with a Windows notification at 70% context:
+## Accounts
 
 ```powershell
-hydra watch --threshold 70
+hydra profile add claude work     # make an account
+hydra claude --account work       # start it once and log in
+hydra profile use claude work     # use it in this folder and its subfolders
+hydra accounts                    # usage per account
 ```
 
-Create isolated account profiles that use native logins (`CLAUDE_CONFIG_DIR` and `CODEX_HOME`) and bind them to a repo. The binding also covers its subfolders:
+The account `default` is your normal login. The account `auto` picks the account with the most usage left and skips accounts at 90% or more. A usage window counts as empty after its reset time.
+
+- Claude accounts use `CLAUDE_CONFIG_DIR`. A new account starts with a `CLAUDE.md` that imports `~/.claude/CLAUDE.md`.
+- Codex accounts use `CODEX_HOME`. A new account starts with a copy of your `config.toml` and `AGENTS.md`.
+- Antigravity has no setting for its config folder, so Hydra moves its home folder (`USERPROFILE`). This is experimental. Tools that `agy` runs see that home folder too.
+
+Usage data comes from the Claude status line (Pro, Max and Ultra plans only) and from Codex transcripts. Antigravity does not report usage.
+
+Check the terms of each provider before you use several personal subscriptions to get more usage.
+
+## Routes
+
+A route sends a type of task to a chosen agent, model and effort. Routes are in `~/.hydra/config.json`. The first route whose regular expression matches the prompt applies. The defaults are:
+
+```json
+"routes": [
+  { "name": "writing", "match": "\\b(email|letter|draft|proofread|rewrite|reply to|blog|post|summari[sz]e)\\b", "agent": "claude", "model": "sonnet", "effort": "low" },
+  { "name": "code", "match": "\\b(fix|bug|error|test|refactor|implement|debug|build)\\b", "agent": "claude", "model": "opus", "effort": "high" }
+]
+```
+
+In the same file, `defaults` sets the agent and account, and `agents.<name>` sets the default model and effort and the lists in the pickers. A `null` model or effort means the agent's own default.
+
+Inside a running Claude session, Hydra cannot change the model for you. When a prompt matches a route with a different model, the status line shows a hint such as `→ sonnet (writing): /model sonnet`.
+
+## Other commands
 
 ```powershell
-hydra profile add claude work
-hydra profile run claude --profile work
-hydra profile run claude --profile work -- --resume
-hydra profile use claude work
+hydra status                          # recent sessions, all agents and accounts
+hydra search "rust inference"         # search all histories
+hydra handoff --to codex --launch     # hand the newest session to another agent
+hydra watch --threshold 70            # handoffs for Codex and Antigravity
+hydra sync-skills --source C:\dev\Skills-repository
 ```
 
-Link skills from `~/.agents/skills` into `~/.claude/skills`, `~/.codex/skills`, and every Hydra profile, and install the shared `handoff` skill:
-
-```powershell
-hydra sync-skills
-```
-
-`--force` replaces a folder that is in the way. Hydra renames the old folder to `<name>.bak-<time>` and does not delete it.
+`sync-skills` links each skill folder into Claude, Codex and every account. With `--force`, it renames a folder that is in the way to `<name>.bak-<time>` and does not delete it.
 
 ## Tests
 
