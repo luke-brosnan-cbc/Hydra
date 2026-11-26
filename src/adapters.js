@@ -1,0 +1,269 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+const DEFAULT_WINDOWS = {
+  claude: 200_000,
+  codex: 200_000,
+  agy: 1_000_000,
+};
+
+export function getDefaultRoots(home = os.homedir()) {
+  return {
+    claude: path.join(home, '.claude', 'projects'),
+    codex: path.join(home, '.codex', 'sessions'),
+    agy: path.join(home, '.gemini', 'antigravity-cli', 'brain'),
+  };
+}
+
+function walkJsonl(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkJsonl(full, out);
+    } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function safeJsonLines(filePath) {
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const rows = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      rows.push(JSON.parse(trimmed));
+    } catch {
+      // Skip partial/corrupt trailing line during live writes.
+    }
+  }
+  return rows;
+}
+
+function extractText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part;
+      if (part?.type === 'text' || part?.type === 'input_text' || part?.type === 'output_text') {
+        return part.text || '';
+      }
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function parseClaudeSession(filePath) {
+  const rows = safeJsonLines(filePath);
+  let id = path.basename(filePath, '.jsonl');
+  let cwd = '';
+  let updatedAt = '';
+  let tokens = 0;
+  const messages = [];
+
+  for (const row of rows) {
+    if (row.sessionId) id = row.sessionId;
+    if (row.cwd && !cwd) cwd = row.cwd;
+    if (row.timestamp) updatedAt = row.timestamp;
+
+    if (row.type === 'user' && row.message) {
+      const text = extractText(row.message.content).trim();
+      if (text) messages.push({ role: 'user', text, timestamp: row.timestamp || '' });
+    } else if (row.type === 'assistant' && row.message) {
+      const text = extractText(row.message.content).trim();
+      if (text) messages.push({ role: 'assistant', text, timestamp: row.timestamp || '' });
+      const u = row.message.usage;
+      if (u) {
+        tokens =
+          (u.input_tokens || 0) +
+          (u.cache_creation_input_tokens || 0) +
+          (u.cache_read_input_tokens || 0) +
+          (u.output_tokens || 0);
+      }
+    }
+  }
+
+  const contextWindow = DEFAULT_WINDOWS.claude;
+  return {
+    id,
+    provider: 'claude',
+    filePath,
+    cwd,
+    updatedAt,
+    title: messages.find((m) => m.role === 'user')?.text.slice(0, 80).replace(/\s+/g, ' ') || id,
+    tokens,
+    contextWindow,
+    pct: contextWindow ? Math.min(100, Math.round((tokens / contextWindow) * 1000) / 10) : 0,
+    messages,
+  };
+}
+
+export function parseCodexSession(filePath) {
+  const rows = safeJsonLines(filePath);
+  let id = path.basename(filePath, '.jsonl');
+  let cwd = '';
+  let updatedAt = '';
+  let tokens = 0;
+  let contextWindow = DEFAULT_WINDOWS.codex;
+  const messages = [];
+
+  for (const row of rows) {
+    if (row.timestamp) updatedAt = row.timestamp;
+    if (row.type === 'session_meta' && row.payload) {
+      id = row.payload.id || row.payload.session_id || id;
+      cwd = row.payload.cwd || cwd;
+    } else if (row.type === 'response_item' && row.payload?.type === 'message') {
+      const role = row.payload.role === 'assistant' ? 'assistant' : 'user';
+      const text = extractText(row.payload.content).trim();
+      if (text) messages.push({ role, text, timestamp: row.timestamp || '' });
+    } else if (row.type === 'event_msg' && row.payload?.type === 'token_count') {
+      const info = row.payload.info;
+      if (info?.last_token_usage?.total_tokens) {
+        tokens = info.last_token_usage.total_tokens;
+      } else if (info?.total_token_usage?.total_tokens) {
+        tokens = info.total_token_usage.total_tokens;
+      }
+      if (info?.model_context_window) {
+        contextWindow = info.model_context_window;
+      }
+    }
+  }
+
+  return {
+    id,
+    provider: 'codex',
+    filePath,
+    cwd,
+    updatedAt,
+    title: messages.find((m) => m.role === 'user')?.text.slice(0, 80).replace(/\s+/g, ' ') || id,
+    tokens,
+    contextWindow,
+    pct: contextWindow ? Math.min(100, Math.round((tokens / contextWindow) * 1000) / 10) : 0,
+    messages,
+  };
+}
+
+export function parseAgySession(filePath) {
+  const rows = safeJsonLines(filePath);
+  const parts = filePath.split(path.sep);
+  const brainIdx = parts.lastIndexOf('brain');
+  const id = brainIdx >= 0 && parts[brainIdx + 1] ? parts[brainIdx + 1] : path.basename(path.dirname(filePath));
+  let updatedAt = '';
+  let tokens = 0;
+  const messages = [];
+
+  for (const row of rows) {
+    if (row.created_at) updatedAt = row.created_at;
+    if (row.source === 'USER_EXPLICIT' && row.type === 'USER_INPUT' && row.content) {
+      messages.push({ role: 'user', text: String(row.content).trim(), timestamp: row.created_at || '' });
+    } else if (row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE') {
+      if (row.content) {
+        messages.push({ role: 'assistant', text: String(row.content).trim(), timestamp: row.created_at || '' });
+      }
+      const total = (row.input_tokens || 0) + (row.cache_read_tokens || 0) + (row.output_tokens || 0);
+      if (total > 0) tokens = total;
+    }
+  }
+
+  const contextWindow = DEFAULT_WINDOWS.agy;
+  return {
+    id,
+    provider: 'agy',
+    filePath,
+    cwd: '',
+    updatedAt,
+    title: messages.find((m) => m.role === 'user')?.text.slice(0, 80).replace(/\s+/g, ' ') || id,
+    tokens,
+    contextWindow,
+    pct: contextWindow ? Math.min(100, Math.round((tokens / contextWindow) * 1000) / 10) : 0,
+    messages,
+  };
+}
+
+export function parseSession(filePath, provider) {
+  if (provider === 'claude') return parseClaudeSession(filePath);
+  if (provider === 'codex') return parseCodexSession(filePath);
+  if (provider === 'agy') return parseAgySession(filePath);
+  throw new Error(`Unknown provider: ${provider}`);
+}
+
+export function listSessionFiles({ provider, roots = getDefaultRoots(), limit = 20 } = {}) {
+  const providers = provider ? [provider] : ['claude', 'codex', 'agy'];
+  const files = [];
+
+  for (const p of providers) {
+    const root = roots[p];
+    if (!root || !fs.existsSync(root)) continue;
+    if (p === 'agy') {
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const candidate = path.join(root, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+        if (fs.existsSync(candidate)) {
+          files.push({ provider: p, filePath: candidate, mtimeMs: fs.statSync(candidate).mtimeMs });
+        }
+      }
+    } else {
+      for (const f of walkJsonl(root)) {
+        files.push({ provider: p, filePath: f, mtimeMs: fs.statSync(f).mtimeMs });
+      }
+    }
+  }
+
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return limit ? files.slice(0, limit) : files;
+}
+
+export function listSessions({ provider, roots, limit = 10 } = {}) {
+  const files = listSessionFiles({ provider, roots, limit: limit * 2 });
+  const sessions = [];
+  for (const f of files) {
+    const s = parseSession(f.filePath, f.provider);
+    if (s.messages.length === 0) continue;
+    sessions.push({ ...s, mtimeMs: f.mtimeMs });
+    if (sessions.length >= limit) break;
+  }
+  return sessions;
+}
+
+export function findSession(idOrPrefix, { provider, roots } = {}) {
+  const files = listSessionFiles({ provider, roots, limit: 200 });
+  for (const f of files) {
+    const s = parseSession(f.filePath, f.provider);
+    if (s.id === idOrPrefix || s.id.startsWith(idOrPrefix)) return s;
+  }
+  return null;
+}
+
+export function searchSessions(query, { provider, roots, limit = 10, scanLimit = 60 } = {}) {
+  const needle = query.toLowerCase();
+  const files = listSessionFiles({ provider, roots, limit: scanLimit });
+  const hits = [];
+
+  for (const f of files) {
+    const s = parseSession(f.filePath, f.provider);
+    for (const m of s.messages) {
+      const idx = m.text.toLowerCase().indexOf(needle);
+      if (idx >= 0) {
+        const start = Math.max(0, idx - 60);
+        const end = Math.min(m.text.length, idx + needle.length + 100);
+        hits.push({
+          id: s.id,
+          provider: s.provider,
+          updatedAt: s.updatedAt,
+          cwd: s.cwd,
+          role: m.role,
+          snippet: m.text.slice(start, end).replace(/\s+/g, ' '),
+        });
+        break;
+      }
+    }
+    if (hits.length >= limit) break;
+  }
+  return hits;
+}
