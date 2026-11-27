@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout } from 'ink';
 import { AGENTS, loadConfig, listAccounts, findBoundProfile } from './profiles.js';
-import { runTurn, handoffPrompt, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError } from './chat.js';
+import { runTurn, handoffPrompt, transcriptText, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError } from './chat.js';
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, loadOf } from './usage.js';
@@ -18,6 +18,8 @@ const LOGO = [
 const GRADIENT = ['#2dd4bf', '#22d3ee', '#38bdf8', '#818cf8', '#a78bfa', '#818cf8', '#38bdf8', '#22d3ee'];
 const AGENT_COLOR = { claude: '#d97757', codex: '#10a37f', agy: '#4285f4' };
 const CHIPS = ['agent', 'account', 'model', 'effort'];
+// The rolling note starts once the chat passes this many characters. Below it, a switch sends the chat whole.
+const NOTE_FROM = 20000;
 
 // SGR mouse report: ESC [ < button ; x ; y M (press) or m (release). Ink may strip the ESC.
 const MOUSE_RE = /\x1b?\[<(\d+);(\d+);(\d+)([mM])/g;
@@ -221,6 +223,11 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     const same = Boolean(sameAgent && (c.last.account === t.account || moveSession(t.agent, c.session, c.last.account, t.account, { cfg })));
     if (!retry) c.userAt = c.entries.length;
     const prior = c.entries.slice(0, c.userAt);
+    // A retry after the agent already acted: tell the next one what ran, so it checks before redoing it.
+    const ran = retry ? c.entries.slice(c.userAt + 1).filter((e) => e.kind === 'tool') : [];
+    const ask = ran.length ? `${text}
+
+(The previous agent was cut off on a usage limit while doing this. It had already run: ${ran.map((e) => `${e.tool} ${e.detail || ''}`.trim()).join('; ')}. Check git diff and the files before you redo any of it.)` : text;
     if (!retry) c.entries.push({ kind: 'user', text });
     c.entries.push({ kind: 'turn', agent: t.agent, text: [t.agent, t.account, t.model, t.effort].filter(Boolean).join(' · ') });
     if (!same) c.session = null;
@@ -228,7 +235,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     setScroll(0);
     setPrompt('');
     const signalFile = signalPath();
-    const turn = run(t, { prompt: same ? text : handoffPrompt({ ...c, entries: prior }, text, { cwd }), resume: same ? c.session : null, cwd, cfg, signalFile });
+    const turn = run(t, { prompt: same ? ask : handoffPrompt({ ...c, entries: prior }, ask, { cwd }), resume: same ? c.session : null, cwd, cfg, signalFile });
     c.turn = turn;
     let limited = false;
     turn.on('event', (e) => {
@@ -242,7 +249,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       if (e.tool) c.entries.push({ kind: 'tool', tool: e.tool, detail: e.detail });
       if (e.error) c.entries.push({ kind: 'error', text: e.error });
       if (e.context) {
-        const pct = (100 * e.context) / contextWindow(t, e.context);
+        const pct = (100 * e.context) / (e.window || contextWindow(t, e.context));
         // Never compact: past the threshold, the next message starts a fresh session with the conversation so far.
         if (pct >= Number(process.env.HYDRA_THRESHOLD || 70) && !c.fresh) {
           c.fresh = true;
@@ -290,6 +297,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     const c = conv.current;
     const upTo = c.entries.length;
     if (c.noting || !c.entries.slice(c.noteUpTo).some((e) => e.kind === 'text')) return;
+    // A short chat goes over whole (handoffPrompt sends up to 40k characters), so the note is not needed yet.
+    if (!c.note && transcriptText(c.entries).length < NOTE_FROM) return;
     c.noting = true;
     noteWriter({ note: c.note, entries: c.entries.slice(c.noteUpTo, upTo), cfg }).then((note) => {
       c.noting = false;
@@ -369,7 +378,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     if (key.ctrl && input === 'u') return setPrompt('');
     if (chatOn && key.ctrl && input === 'o') {
       // Show the handover note the next agent would get.
-      c.entries.push({ kind: 'notice', text: c.note ? `Handover note:\n${c.note}` : 'No handover note yet. It starts after the first reply.' });
+      c.entries.push({ kind: 'notice', text: c.note ? `Handover note:\n${c.note}` : 'No handover note yet. It starts once the chat is too long to hand over whole.' });
       setScroll(0);
       return rerender();
     }
@@ -394,6 +403,16 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     options(CHIPS[chip]).map((o, i) => h(Text, { key: String(o), inverse: i === menuIdx }, ` ${o ?? 'default'} `)));
 
   const panelW = columns - 2 - (big ? emblemW + 2 : 0);
+  // What Enter will do: the same choice send() makes, without side effects.
+  const nextLine = () => {
+    const c = conv.current;
+    const t = nextTarget(target, { last: c.last, auto: autoAccount(target), agentPinned: override.agent !== undefined, full: full.current, cfg });
+    const how = c.session && c.last && !c.fresh && c.last.agent === t.agent
+      ? (c.last.account === t.account ? 'resume session' : `move session from ${c.last.account}`)
+      : !c.entries.some((e) => e.kind === 'user') ? 'new session'
+      : c.note ? 'new session · handoff note + recent messages' : 'new session · the chat so far';
+    return `Next: ${t.agent} · ${t.account} · ${how}`;
+  };
   const busy = Boolean(conv.current.turn);
   const promptBox = h(Box, { borderStyle: 'round', borderColor: focus === 'prompt' ? AGENT_COLOR[target.agent] : 'gray', paddingX: 1, marginTop: 1 },
     h(Text, { color: AGENT_COLOR[target.agent] }, '❯ '),
@@ -407,9 +426,9 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       h(Text, { dimColor: true }, cwd)));
 
   if (chatOn) {
-    // Header 3 rows, prompt box 4, footer 2, plus 1 spare. The transcript gets the rest.
+    // Header 3 rows, prompt box 4, next line 1, footer 2, plus 1 spare. The transcript gets the rest.
     const menuH = focus === 'menu' ? options(CHIPS[chip]).length + 2 : 0;
-    const height = Math.max(3, (stdout?.rows || 30) - 10 - menuH);
+    const height = Math.max(3, (stdout?.rows || 30) - 11 - menuH);
     const lines = chatLines(conv.current.entries, panelW);
     const end = Math.max(0, lines.length - scroll);
     const shown = lines.slice(Math.max(0, end - height), end);
@@ -420,6 +439,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
         shown.length ? shown.map((l, i) => h(Text, { key: i, bold: l.bold, color: l.color, dimColor: l.dim, wrap: 'truncate' }, l.text || ' '))
           : h(Text, { dimColor: true }, 'New chat. Each message goes to the agent in the top right. Routes can pick another one per message.')),
       promptBox,
+      h(Text, { dimColor: true, wrap: 'truncate' }, nextLine()),
       h(Text, { dimColor: true, wrap: 'truncate' },
         focus === 'chips' || focus === 'menu' ? '←→ pick · Enter open/choose · Esc back · or click'
           : `Enter send · Tab agent/account/model/effort · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
