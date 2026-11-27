@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout } from 'ink';
-import { AGENTS, loadConfig, listAccounts } from './profiles.js';
-import { runTurn, withContext, contextWindow, takeSignal, signalPath } from './chat.js';
+import { AGENTS, loadConfig, listAccounts, findBoundProfile } from './profiles.js';
+import { runTurn, withContext, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError } from './chat.js';
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, loadOf } from './usage.js';
@@ -167,6 +167,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const [scroll, setScroll] = useState(0);
   const conv = useRef({ entries: [], session: null, last: null, fresh: false, turn: null });
   const rerender = () => bump((n) => n + 1);
+  const full = useRef({}); // accounts that just hit their limit: { 'claude/work': epoch ms }
 
   const recent = useMemo(() => sessions || listSessions({ limit: 6 }), [sessions, chatOn]);
   // Picking an account reads usage files, so do it once per agent, not on every key press.
@@ -195,12 +196,25 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   };
 
   // One message: route it, run the agent headless, stream its events into the transcript.
-  const send = (text, t = target) => {
+  // An automatic account (not picked by hand or bound to the project) follows usage. See nextTarget.
+  const autoAccount = (t) => override.account === undefined && !findBoundProfile(cfg, t.agent, cwd) && cfg.defaults.account === 'auto';
+  const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined } = {}) => {
     const c = conv.current;
     if (c.turn) return;
-    const same = c.last && c.last.agent === t.agent && c.last.account === t.account && c.session && !c.fresh;
-    const prior = c.entries.slice();
-    c.entries.push({ kind: 'user', text }, { kind: 'turn', agent: t.agent, text: [t.agent, t.account, t.model, t.effort].filter(Boolean).join(' · ') });
+    const t = nextTarget(base, { last: c.last, auto, agentPinned, full: full.current, cfg });
+    if (retry && full.current[`${t.agent}/${t.account}`]) {
+      c.entries.push({ kind: 'error', text: 'Every account is out of usage. Pick an agent or account by hand, or wait for a reset.' });
+      return rerender();
+    }
+    if (auto) picks[t.agent] = t.account; // so the pickers show where the message really goes
+    if (t.agent !== base.agent || t.account !== base.account) c.entries.push({ kind: 'notice', text: `${base.agent} · ${base.account} is near its limit: using ${t.agent} · ${t.account}` });
+    // Same agent: continue its native session, copied into the new account if the account changed.
+    const sameAgent = c.session && c.last && !c.fresh && c.last.agent === t.agent;
+    const same = Boolean(sameAgent && (c.last.account === t.account || moveSession(t.agent, c.session, c.last.account, t.account, { cfg })));
+    if (!retry) c.userAt = c.entries.length;
+    const prior = c.entries.slice(0, c.userAt);
+    if (!retry) c.entries.push({ kind: 'user', text });
+    c.entries.push({ kind: 'turn', agent: t.agent, text: [t.agent, t.account, t.model, t.effort].filter(Boolean).join(' · ') });
     if (!same) c.session = null;
     c.fresh = false;
     setScroll(0);
@@ -208,7 +222,9 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     const signalFile = signalPath();
     const turn = run(t, { prompt: same ? text : withContext(prior, text), resume: same ? c.session : null, cwd, cfg, signalFile });
     c.turn = turn;
+    let limited = false;
     turn.on('event', (e) => {
+      if ((e.error && isLimitError(e.error)) || e.usage?.status === 'rejected') limited = true;
       const last = c.entries[c.entries.length - 1];
       if (e.session) c.session = e.session;
       if (e.text) {
@@ -235,6 +251,13 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       ended = true;
       c.turn = null;
       c.last = t;
+      // Out of usage: mark the account and send the same message again on the next one.
+      if (limited && auto && retry < 4) {
+        full.current[`${t.agent}/${t.account}`] = Date.now();
+        c.entries.push({ kind: 'notice', text: `${t.agent} · ${t.account} is out of usage: sending again on another account` });
+        setTimeout(() => send(text, base, { retry: retry + 1, auto, agentPinned }), 0);
+        return rerender();
+      }
       // The agent ran `hydra switch ...`: move to that target and let it continue.
       const req = takeSignal(signalFile);
       if (req) {
@@ -243,7 +266,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
           c.fresh = true; // a switch always ends the current session, `hydra switch fresh` included
           setOverride({ agent: next.agent, account: next.account, model: next.model ?? undefined, effort: next.effort ?? undefined });
           c.entries.push({ kind: 'notice', text: `switched to ${next.agent} · ${next.account}` });
-          setTimeout(() => send(HANDOFF_PROMPT, next), 0);
+          setTimeout(() => send(HANDOFF_PROMPT, next, { auto: false }), 0);
         } catch (err) {
           c.entries.push({ kind: 'error', text: err.message });
         }

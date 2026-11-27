@@ -3,9 +3,10 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
-import { accountEnv, getHydraHome, loadConfig } from './profiles.js';
+import { AGENTS, accountEnv, getHydraHome, loadConfig, listAccounts } from './profiles.js';
+import { accountRoots } from './adapters.js';
 import { claudeLaunchSettings } from './launch.js';
-import { recordClaudeUsage } from './usage.js';
+import { recordClaudeUsage, readUsage, loadOf } from './usage.js';
 
 // Hydra's own chat: each message runs the agent headless (no screen of its own) and streams events back.
 // Tool approvals cannot be asked in this mode, so each agent runs in its automatic mode.
@@ -169,3 +170,55 @@ export function takeSignal(signalFile) {
   }
 }
 export const signalPath = (hydraHome = getHydraHome()) => path.join(hydraHome, 'signals', `chat-${process.pid}.json`);
+
+// Copies a native session file into another account of the same agent, so that account resumes it with
+// the full history. Claude and Codex keep sessions as plain files under the account folder; agy does not.
+// Returns false when it cannot, and the caller falls back to passing the conversation in the prompt.
+export function moveSession(agent, id, from, to, { cfg = loadConfig(), home } = {}) {
+  if (!['claude', 'codex'].includes(agent) || !id || from === to) return false;
+  const roots = accountRoots(agent, cfg, home);
+  const src = roots.find((r) => r.account === from)?.dir;
+  const dst = roots.find((r) => r.account === to)?.dir;
+  if (!src || !dst || !fs.existsSync(src)) return false;
+  const find = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const f = path.join(dir, e.name);
+      if (e.isDirectory() && e.name !== 'subagents') {
+        const hit = find(f);
+        if (hit) return hit;
+      } else if (e.name.endsWith('.jsonl') && e.name.includes(id)) return f;
+    }
+    return null;
+  };
+  const file = find(src);
+  if (!file) return false;
+  const rel = path.relative(src, file); // claude: <project>/<id>.jsonl, codex: YYYY/MM/DD/rollout-...-<id>.jsonl
+  fs.mkdirSync(path.dirname(path.join(dst, rel)), { recursive: true });
+  fs.copyFileSync(file, path.join(dst, rel));
+  // Claude keeps subagent transcripts and large tool results in a folder named after the session.
+  const side = file.replace(/\.jsonl$/, '');
+  if (fs.existsSync(side)) fs.cpSync(side, path.join(dst, rel.replace(/\.jsonl$/, '')), { recursive: true, force: true });
+  return true;
+}
+
+// Where the next message goes when the account is automatic. Stays on the last account until it is near
+// its limit (each move loses the prompt cache), then takes the account of the same agent with the most room.
+// When every account of that agent is full and the user did not pin the agent, moves to another agent.
+// `full` holds accounts that just failed on a limit: { 'claude/work': epoch ms }.
+export function nextTarget(t, { last = null, auto = true, agentPinned = false, full = {}, cfg = loadConfig(), ceiling = 90, usageOf = (agent, a) => readUsage(agent, a, { cfg }), now = Date.now() } = {}) {
+  if (!auto) return t;
+  const load = (agent, a) => (now - (full[`${agent}/${a}`] || 0) < 30 * 60_000 ? 100 : loadOf(usageOf(agent, a)));
+  const best = (agent) => listAccounts(agent, cfg).map((a) => [a, load(agent, a)]).filter(([, l]) => l < ceiling).sort((x, y) => x[1] - y[1])[0]?.[0];
+  if (last?.agent === t.agent && load(t.agent, last.account) < ceiling) return { ...t, account: last.account };
+  const account = best(t.agent);
+  if (account) return { ...t, account };
+  if (agentPinned) return t;
+  for (const agent of AGENTS) {
+    const a = agent !== t.agent && best(agent);
+    if (a) return { agent, account: a, model: cfg.agents[agent].model, effort: cfg.agents[agent].effort, route: null };
+  }
+  return t;
+}
+
+// Errors that mean "this account is out of usage", so the message should go to another account.
+export const isLimitError = (msg) => /rate.?limit|usage limit|limit reached|quota|exhausted|\b429\b|out of (credits|usage)/i.test(msg || '');

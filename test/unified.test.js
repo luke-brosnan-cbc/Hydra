@@ -229,3 +229,66 @@ test('a new agent gets the conversation so far; transcript lines fit the panel',
   const lines = chatLines([{ kind: 'text', text: 'x'.repeat(25) }], 10);
   assert.deepEqual(lines.map((l) => l.text.length), [10, 10, 5]);
 });
+
+test('next message stays on its account until near the limit, then moves account, then agent', async () => {
+  const { nextTarget } = await import('../src/chat.js');
+  const cfg = loadConfig(mkTmp());
+  cfg.profiles.claude.work = 'x';
+  const use = { 'claude/default': 50, 'claude/work': 20, 'codex/default': 10 };
+  const usageOf = (agent, a) => ({ windows: [{ label: '5h', usedPct: use[`${agent}/${a}`] ?? 0, resetsAt: 0 }] });
+  const t = { agent: 'claude', account: 'work', model: 'opus', effort: null };
+  const next = (o) => nextTarget(t, { cfg, usageOf, ...o });
+  assert.equal(next({ last: { agent: 'claude', account: 'default' } }).account, 'default', 'sticky below the ceiling');
+  use['claude/default'] = 95;
+  assert.equal(next({ last: { agent: 'claude', account: 'default' } }).account, 'work', 'moves when near the limit');
+  assert.equal(next({ full: { 'claude/work': Date.now() } }).agent, 'codex', 'all claude accounts full: another agent');
+  assert.equal(next({ full: { 'claude/work': Date.now() }, agentPinned: true }).agent, 'claude', 'a pinned agent stays');
+  assert.equal(next({ auto: false, last: { agent: 'claude', account: 'default' } }).account, 'work', 'a hand-picked account stays');
+});
+
+test('a session file is copied into another account so it can resume there', async () => {
+  const { moveSession } = await import('../src/chat.js');
+  const home = mkTmp();
+  const cfg = loadConfig(mkTmp());
+  cfg.profiles.claude.work = path.join(home, 'work');
+  const file = path.join(home, '.claude', 'projects', 'C--proj', 'abc-123.jsonl');
+  fs.mkdirSync(path.join(path.dirname(file), 'abc-123', 'subagents'), { recursive: true });
+  fs.writeFileSync(file, '{}\n');
+  fs.writeFileSync(path.join(path.dirname(file), 'abc-123', 'subagents', 'a.jsonl'), '{}\n');
+  assert.equal(moveSession('claude', 'abc-123', 'default', 'work', { cfg, home }), true);
+  assert.ok(fs.existsSync(path.join(home, 'work', 'projects', 'C--proj', 'abc-123.jsonl')));
+  assert.ok(fs.existsSync(path.join(home, 'work', 'projects', 'C--proj', 'abc-123', 'subagents', 'a.jsonl')));
+  assert.equal(moveSession('claude', 'missing', 'default', 'work', { cfg, home }), false);
+  assert.equal(moveSession('agy', 'abc-123', 'default', 'work', { cfg, home }), false);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('a message that hits a usage limit is sent again on another account', async () => {
+  const { EventEmitter } = await import('node:events');
+  const cfg = loadConfig(mkTmp());
+  cfg.profiles.claude.work = 'x';
+  cfg.routes = [];
+  const calls = [];
+  const run = (target, opts) => {
+    calls.push({ account: target.account, prompt: opts.prompt });
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    setTimeout(() => {
+      turn.emit('event', calls.length === 1 ? { error: "You've hit your usage limit" } : { text: 'hello' });
+      turn.emit('event', { done: true });
+    }, 5);
+    return turn;
+  };
+  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], run }));
+  const tick = () => new Promise((r) => setTimeout(r, 80));
+  await tick();
+  for (const ch of 'hi') ui.stdin.write(ch);
+  await tick();
+  ui.stdin.write('\r');
+  for (let i = 0; i < 20 && calls.length < 2; i++) await tick();
+  await tick();
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0].account, calls[1].account);
+  assert.match(ui.lastFrame(), /out of usage: sending again/);
+  assert.match(ui.lastFrame(), /hello/);
+  ui.unmount();
+});
