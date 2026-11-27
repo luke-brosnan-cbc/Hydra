@@ -128,11 +128,18 @@ test('hooks: route hint, usage-based rotation nudge, account in status line', ()
   fs.rmSync(hydraHome, { recursive: true, force: true });
 });
 
-test('home screen shows pickers, routes as you type, and launches', async () => {
+test('home screen shows pickers, routes as you type, and chats inside Hydra', async () => {
   const hydraHome = mkTmp();
   const cfg = loadConfig(hydraHome);
   const results = [];
-  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], onDone: (r) => results.push(r) }));
+  const { EventEmitter } = await import('node:events');
+  const run = (target, opts) => {
+    results.push({ target, prompt: opts.prompt });
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    setTimeout(() => turn.emit('event', { text: 'Dear team,' }) || turn.emit('event', { done: true }), 10);
+    return turn;
+  };
+  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], run }));
   const tick = () => new Promise((r) => setTimeout(r, 60));
   await tick();
   assert.match(ui.lastFrame(), /claude ▾/);
@@ -144,9 +151,11 @@ test('home screen shows pickers, routes as you type, and launches', async () => 
   assert.match(ui.lastFrame(), /sonnet ▾/);
   ui.stdin.write('\r');
   await tick();
-  assert.equal(results[0].kind, 'new');
   assert.equal(results[0].target.model, 'sonnet');
   assert.equal(results[0].prompt, 'write an email');
+  await tick();
+  assert.match(ui.lastFrame(), /❯ write an email/);
+  assert.match(ui.lastFrame(), /Dear team,/);
   ui.unmount();
 
   assert.deepEqual(parseMouse('\x1b[<0;12;1M'), [{ button: 0, x: 12, y: 1, press: true }]);
@@ -192,4 +201,31 @@ test('host runs the agent in a pseudo-terminal, draws the bar and sends switch r
   stdin.emit('data', Buffer.from('quit'));
   await exited;
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('chat parses each agent\'s headless events into one shape', async () => {
+  const { parseEvent } = await import('../src/chat.js');
+  assert.deepEqual(parseEvent('claude', { type: 'system', subtype: 'init', session_id: 's1' }), [{ session: 's1' }]);
+  assert.deepEqual(parseEvent('claude', { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'hi' } } }), [{ text: 'hi' }]);
+  assert.deepEqual(parseEvent('claude', { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }] } }), [{ tool: 'Bash', detail: 'npm test' }]);
+  assert.deepEqual(parseEvent('claude', { type: 'result', is_error: false, session_id: 's1' }), [{ session: 's1', done: true }]);
+  assert.deepEqual(parseEvent('codex', { type: 'item.completed', item: { type: 'agent_message', text: '47' } }), [{ text: '47\n' }]);
+  assert.deepEqual(parseEvent('codex', { type: 'turn.failed', error: { message: 'bad model' } }), [{ error: 'bad model' }, { done: true }]);
+  const st = {};
+  const step = { event: 'step_update', step_update: { step_index: 2, step_type: 'run_command', state: 'ACTIVE' } };
+  assert.equal(parseEvent('agy', step, st).length, 1);
+  assert.equal(parseEvent('agy', step, st).length, 0, 'a step shows once');
+  assert.deepEqual(parseEvent('agy', { event: 'result', result: { status: 'SUCCESS', conversation_id: 'c1' } }), [{ session: 'c1', done: true }]);
+});
+
+test('a new agent gets the conversation so far; transcript lines fit the panel', async () => {
+  const { withContext } = await import('../src/chat.js');
+  const { chatLines } = await import('../src/ui.js');
+  assert.equal(withContext([], 'hi'), 'hi');
+  const p = withContext([{ kind: 'user', text: 'my number is 47' }, { kind: 'tool', tool: 'Bash' }, { kind: 'text', text: 'noted' }], 'what number?');
+  assert.match(p, /User: my number is 47\n\nAssistant: noted/);
+  assert.match(p, /what number\?$/);
+  assert.doesNotMatch(p, /Bash/);
+  const lines = chatLines([{ kind: 'text', text: 'x'.repeat(25) }], 10);
+  assert.deepEqual(lines.map((l) => l.text.length), [10, 10, 5]);
 });

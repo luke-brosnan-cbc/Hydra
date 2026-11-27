@@ -14,7 +14,7 @@ export const HANDOFF_PROMPT =
 
 // Claude settings for Hydra-launched sessions: never auto-compact (Hydra hands off instead).
 // Extra accounts also get the main account's status line and hooks.
-function claudeLaunchSettings(account, hydraHome, home = os.homedir()) {
+export function claudeLaunchSettings(account, hydraHome, home = os.homedir()) {
   const settings = { autoCompactEnabled: false };
   if (account !== 'default') {
     try {

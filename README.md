@@ -31,22 +31,23 @@ hydra sync-skills   # install the handoff and hydra-switch skills for every agen
 Run `hydra` in a project folder.
 
 - The top right shows four pickers: agent, account, model and effort. Hydra fills them from your config and from the route that matches your prompt. To change one, click it, or press Tab, use the arrow keys and press Enter. Ctrl+R resets the pickers to automatic.
-- Type a task and press Enter. Hydra starts the chosen agent with that prompt.
+- Type a task and press Enter. The chat opens in the same screen.
 - Press the down arrow to pick a recent session from any agent or account. Enter resumes it natively. `h` hands it off to the agent in the pickers.
 - The usage panel shows the 5-hour and weekly use of each account.
 
-The agent runs inside Hydra. The bottom row of the terminal is the Hydra bar, in the agent's colour. It shows the agent, account, model, effort and usage. Press Ctrl+] to open the switch menu:
+## The chat
 
-| Key | Result |
-|---|---|
-| `c`, `x`, `a` | Switch to Claude, Codex or Antigravity. |
-| `n` | Switch to the account with the most usage left. |
-| `f` | Continue in a fresh session. |
-| `h` | Stop the agent and go back to the home screen. |
+The chat stays in Hydra. The agents never show their own screens. Hydra runs each message through the agent's headless mode (`claude -p`, `codex exec`, `agy --print`) and shows the reply, tool calls and errors in its own transcript.
 
-For a switch, Hydra types a request into the agent. The agent writes `HANDOFF.md` and runs `hydra switch`. Then Hydra starts the next agent below the same bar.
+- Each message goes to the agent, account, model and effort in the pickers. A route that matches the message can choose them. To change them between messages, use the pickers.
+- When the agent or account changes, the next agent gets the conversation so far with the message. With the same agent and account, Hydra resumes the native session.
+- When the context passes 70% (set `HYDRA_THRESHOLD` to change it), the next message starts a fresh session with the conversation so far. No agent compacts.
+- If an agent runs `hydra switch`, Hydra moves to that target and lets it continue.
+- Esc stops a running reply. With no reply running, Esc goes back to the home screen. PgUp and PgDn scroll. Ctrl+C quits.
 
-When the agent exits, you return to the home screen. Esc quits.
+Headless mode cannot ask you to approve a tool. So Claude runs with `--permission-mode auto`, Codex with `--approve-for-me` and Antigravity with `--mode auto`.
+
+`hydra claude`, `hydra codex` and `hydra agy` still start the agent's own interactive screen, with the Hydra bar on the bottom row. Ctrl+] opens a switch menu there.
 
 The hydra on the left shows the selected agent. It is orange with a starburst on its chest for Claude, white with a knot for Codex, and blue with a star for Antigravity. Before you choose an agent, it shows a moving gradient. A terminal 107 columns or wider shows the large hydra. A narrower one, such as an editor panel, shows a small hydra. Below 81 columns, only a wordmark shows.
 
