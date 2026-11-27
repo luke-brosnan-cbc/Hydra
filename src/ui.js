@@ -1,10 +1,12 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout } from 'ink';
-import { AGENTS, loadConfig, listAccounts } from './profiles.js';
+import { AGENTS, loadConfig, listAccounts, findBoundProfile } from './profiles.js';
+import { runTurn, handoffPrompt, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError } from './chat.js';
+import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, loadOf } from './usage.js';
 import { listSessions } from './adapters.js';
-import { EMBLEM } from './emblem.js';
+import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 
 const h = React.createElement;
 
@@ -52,11 +54,14 @@ function Logo() {
 
 const THEME = { claude: '#d97757', codex: '#e5e7eb', agy: '#4285f4' };
 const EMBLEM_W = EMBLEM.none[0].length;
+const SMALL_W = EMBLEM_SMALL.none[0].length;
+const PANEL_MIN = 56; // narrowest useful panel beside the emblem
 
 // The hydra emblem rises row by row on opening, then stays. With no agent chosen it shimmers in the Hydra
 // gradient. With an agent chosen (route or manual pick) it takes that agent's colour and chest logo.
-export function Hydra({ active }) {
-  const art = EMBLEM[active] || EMBLEM.none;
+export function Hydra({ active, small = false }) {
+  const set = small ? EMBLEM_SMALL : EMBLEM;
+  const art = set[active] || set.none;
   const [t, setT] = useState(0);
   useEffect(() => {
     const id = setInterval(() => setT((v) => v + 1), 90);
@@ -77,7 +82,7 @@ export function Hydra({ active }) {
     return h(Text, { key: y }, runs.map((r, i) => h(Text, { key: i, color: r.color }, r.text)));
   });
   const word = 'H  Y  D  R  A';
-  lines.push(h(Text, { key: 'w', bold: true, color: active ? THEME[active] : GRADIENT[t % GRADIENT.length] }, `${' '.repeat((EMBLEM_W - word.length) >> 1)}${word}`));
+  lines.push(h(Text, { key: 'w', bold: true, color: active ? THEME[active] : GRADIENT[t % GRADIENT.length] }, `${' '.repeat(Math.max(0, (art[0].length - word.length) >> 1))}${word}`));
   return h(Box, { flexDirection: 'column', marginRight: 2, flexShrink: 0 }, lines);
 }
 
@@ -107,18 +112,56 @@ function UsagePanel({ cfg }) {
   return h(Box, { flexDirection: 'column' }, rows);
 }
 
+// Transcript entries -> screen lines cut to the panel width, so the line count is exact.
+export function chatLines(entries, width) {
+  const out = [];
+  const wrap = (text, style, indent = '') => {
+    const w = Math.max(10, width - indent.length);
+    for (const raw of text.split('\n')) {
+      let s = raw;
+      do {
+        out.push({ text: indent + s.slice(0, w), ...style });
+        s = s.slice(w);
+      } while (s.length);
+    }
+  };
+  for (const e of entries) {
+    if (e.kind === 'user') {
+      out.push({ text: '' });
+      wrap(`❯ ${e.text}`, { bold: true });
+    } else if (e.kind === 'turn') wrap(e.text, { color: AGENT_COLOR[e.agent], dim: true });
+    else if (e.kind === 'text') wrap(e.text.replace(/^\n+|\n+$/g, ''), {});
+    else if (e.kind === 'tool') wrap(`⏺ ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { dim: true }, '  ');
+    else if (e.kind === 'error') wrap(e.text, { color: 'red' });
+    else wrap(e.text, { color: 'yellow' });
+  }
+  return out;
+}
+
+const fromSession = (s) => s.messages.slice(-20).map((m) => ({ kind: m.role === 'user' ? 'user' : 'text', text: m.text, agent: s.provider }));
+
 function ago(ms) {
   const m = Math.round((Date.now() - ms) / 60000);
   return m < 60 ? `${m}m` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
 }
 
-export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone }) {
+export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
+  const [, setSize] = useState(0);
+  useEffect(() => {
+    if (!stdout?.on) return undefined;
+    // Ink keeps the old layout on resize, and the terminal rewraps the old frame. Wipe it and render at the new size.
+    const onResize = () => { if (stdout.isTTY) stdout.write('\x1b[2J\x1b[3J\x1b[H'); setSize((n) => n + 1); };
+    stdout.on('resize', onResize);
+    return () => stdout.off('resize', onResize);
+  }, [stdout]);
   const columns = stdout?.columns || 100;
   // The full hydra needs room. Short or narrow terminals get the small wordmark.
   // The emblem sits left of the panel when there is room. Otherwise the small wordmark goes on top.
-  const big = columns >= EMBLEM_W + 64;
+  // Large emblem in a wide terminal, small one in a narrower one (an editor panel), wordmark below that.
+  const emblemW = columns >= EMBLEM_W + 2 + PANEL_MIN + 8 ? EMBLEM_W : columns >= SMALL_W + 2 + PANEL_MIN ? SMALL_W : 0;
+  const big = emblemW > 0;
   const menuTop = (big ? 3 : LOGO.length) + 2; // first menu item row, below the menu's top border
   const [prompt, setPrompt] = useState('');
   const [override, setOverride] = useState({});
@@ -126,8 +169,15 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const [chip, setChip] = useState(0);
   const [menuIdx, setMenuIdx] = useState(0);
   const [sel, setSel] = useState(0);
+  // Chat: null on the home screen. Otherwise the conversation, kept in a ref because agent events arrive async.
+  const [chatOn, setChatOn] = useState(false);
+  const [, bump] = useState(0);
+  const [scroll, setScroll] = useState(0);
+  const conv = useRef({ entries: [], session: null, last: null, fresh: false, turn: null, note: '', noteUpTo: 0 });
+  const rerender = () => bump((n) => n + 1);
+  const full = useRef({}); // accounts that just hit their limit: { 'claude/work': epoch ms }
 
-  const recent = useMemo(() => sessions || listSessions({ limit: 6 }), [sessions]);
+  const recent = useMemo(() => sessions || listSessions({ limit: 6 }), [sessions, chatOn]);
   // Picking an account reads usage files, so do it once per agent, not on every key press.
   const picks = useMemo(() => ({}), []);
   const pick = (agent) => (picks[agent] ??= pickAccount(agent, { cfg }));
@@ -148,8 +198,110 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     setFocus('prompt');
   };
   const finish = (result) => {
+    conv.current.turn?.stop();
     onDone?.(result);
     exit();
+  };
+
+  // One message: route it, run the agent headless, stream its events into the transcript.
+  // An automatic account (not picked by hand or bound to the project) follows usage. See nextTarget.
+  const autoAccount = (t) => override.account === undefined && !findBoundProfile(cfg, t.agent, cwd) && cfg.defaults.account === 'auto';
+  const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined } = {}) => {
+    const c = conv.current;
+    if (c.turn) return;
+    const t = nextTarget(base, { last: c.last, auto, agentPinned, full: full.current, cfg });
+    if (retry && full.current[`${t.agent}/${t.account}`]) {
+      c.entries.push({ kind: 'error', text: 'Every account is out of usage. Pick an agent or account by hand, or wait for a reset.' });
+      return rerender();
+    }
+    if (auto) picks[t.agent] = t.account; // so the pickers show where the message really goes
+    if (t.agent !== base.agent || t.account !== base.account) c.entries.push({ kind: 'notice', text: `${base.agent} · ${base.account} is near its limit: using ${t.agent} · ${t.account}` });
+    // Same agent: continue its native session, copied into the new account if the account changed.
+    const sameAgent = c.session && c.last && !c.fresh && c.last.agent === t.agent;
+    const same = Boolean(sameAgent && (c.last.account === t.account || moveSession(t.agent, c.session, c.last.account, t.account, { cfg })));
+    if (!retry) c.userAt = c.entries.length;
+    const prior = c.entries.slice(0, c.userAt);
+    if (!retry) c.entries.push({ kind: 'user', text });
+    c.entries.push({ kind: 'turn', agent: t.agent, text: [t.agent, t.account, t.model, t.effort].filter(Boolean).join(' · ') });
+    if (!same) c.session = null;
+    c.fresh = false;
+    setScroll(0);
+    setPrompt('');
+    const signalFile = signalPath();
+    const turn = run(t, { prompt: same ? text : handoffPrompt({ ...c, entries: prior }, text, { cwd }), resume: same ? c.session : null, cwd, cfg, signalFile });
+    c.turn = turn;
+    let limited = false;
+    turn.on('event', (e) => {
+      if ((e.error && isLimitError(e.error)) || e.usage?.status === 'rejected') limited = true;
+      const last = c.entries[c.entries.length - 1];
+      if (e.session) c.session = e.session;
+      if (e.text) {
+        if (last?.kind === 'text') last.text += e.text;
+        else c.entries.push({ kind: 'text', text: e.text, agent: t.agent });
+      }
+      if (e.tool) c.entries.push({ kind: 'tool', tool: e.tool, detail: e.detail });
+      if (e.error) c.entries.push({ kind: 'error', text: e.error });
+      if (e.context) {
+        const pct = (100 * e.context) / contextWindow(t, e.context);
+        // Never compact: past the threshold, the next message starts a fresh session with the conversation so far.
+        if (pct >= Number(process.env.HYDRA_THRESHOLD || 70) && !c.fresh) {
+          c.fresh = true;
+          c.entries.push({ kind: 'notice', text: `context ${Math.round(pct)}%: the next message starts a fresh session with this conversation` });
+        }
+      }
+      if (e.done) end();
+      rerender();
+    });
+    // The turn ends at the agent's result. The process can run on for a while after it (SessionEnd hooks).
+    let ended = false;
+    const end = () => {
+      if (ended) return;
+      ended = true;
+      c.turn = null;
+      c.last = t;
+      // Out of usage: mark the account and send the same message again on the next one.
+      if (limited && auto && retry < 4) {
+        full.current[`${t.agent}/${t.account}`] = Date.now();
+        c.entries.push({ kind: 'notice', text: `${t.agent} · ${t.account} is out of usage: sending again on another account` });
+        setTimeout(() => send(text, base, { retry: retry + 1, auto, agentPinned }), 0);
+        return rerender();
+      }
+      // The agent ran `hydra switch ...`: move to that target and let it continue.
+      const req = takeSignal(signalFile);
+      if (req) {
+        try {
+          const next = resolveSwitch(req, t, { cfg, cwd });
+          c.fresh = true; // a switch always ends the current session, `hydra switch fresh` included
+          setOverride({ agent: next.agent, account: next.account, model: next.model ?? undefined, effort: next.effort ?? undefined });
+          c.entries.push({ kind: 'notice', text: `switched to ${next.agent} · ${next.account}` });
+          setTimeout(() => send(HANDOFF_PROMPT, next, { auto: false }), 0);
+        } catch (err) {
+          c.entries.push({ kind: 'error', text: err.message });
+        }
+      }
+      refreshNote();
+      rerender();
+    };
+    turn.on('exit', end);
+    rerender();
+  };
+  // Folds new messages into the rolling handover note in the background. One update at a time.
+  const refreshNote = () => {
+    const c = conv.current;
+    const upTo = c.entries.length;
+    if (c.noting || !c.entries.slice(c.noteUpTo).some((e) => e.kind === 'text')) return;
+    c.noting = true;
+    noteWriter({ note: c.note, entries: c.entries.slice(c.noteUpTo, upTo), cfg }).then((note) => {
+      c.noting = false;
+      if (note) Object.assign(c, { note, noteUpTo: upTo });
+      if (conv.current === c && c.entries.length > upTo && note) refreshNote(); // messages arrived meanwhile
+    });
+  };
+  const openChat = (entries = [], session = null, last = null) => {
+    conv.current = { entries, session, last, fresh: false, turn: null, note: '', noteUpTo: 0 };
+    setChatOn(true);
+    setFocus('prompt');
+    if (entries.length) refreshNote();
   };
 
   useInput((input, key) => {
@@ -190,17 +342,42 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       if (key.escape || (key.upArrow && sel === 0)) setFocus('prompt');
       else if (key.upArrow) setSel((i) => i - 1);
       else if (key.downArrow) setSel((i) => Math.min(recent.length - 1, i + 1));
-      else if (key.return && s) finish({ kind: 'resume', session: s, target: { ...target, agent: s.provider, account: s.account } });
-      else if (input === 'h' && s) finish({ kind: 'handoff', session: s, target });
+      else if (key.return && s) {
+        // Resume: same agent and account, same native session.
+        const account = s.account || 'default';
+        setOverride({ agent: s.provider, account });
+        openChat(fromSession(s), s.id, { agent: s.provider, account });
+      } else if (input === 'h' && s) openChat(fromSession(s)); // hand off: the chosen agent gets the conversation
       return;
     }
     // prompt
-    if (key.escape) return finish(null);
+    const c = conv.current;
+    if (chatOn) {
+      if (key.escape) {
+        if (c.turn) c.turn.stop();
+        else setChatOn(false);
+        return;
+      }
+      if (key.pageUp) return setScroll((v) => v + 10);
+      if (key.pageDown) return setScroll((v) => Math.max(0, v - 10));
+    } else {
+      if (key.escape) return finish(null);
+      if (key.downArrow && recent.length) return setFocus('sessions');
+    }
     if (key.tab) return setFocus('chips');
-    if (key.downArrow && recent.length) return setFocus('sessions');
     if (key.ctrl && input === 'r') return setOverride({});
     if (key.ctrl && input === 'u') return setPrompt('');
-    if (key.return) return finish({ kind: 'new', prompt: prompt.trim(), target });
+    if (chatOn && key.ctrl && input === 'o') {
+      // Show the handover note the next agent would get.
+      c.entries.push({ kind: 'notice', text: c.note ? `Handover note:\n${c.note}` : 'No handover note yet. It starts after the first reply.' });
+      setScroll(0);
+      return rerender();
+    }
+    if (key.return) {
+      if (!chatOn) openChat();
+      if (prompt.trim()) send(prompt.trim());
+      return;
+    }
     if (key.backspace || key.delete) return setPrompt((p) => p.slice(0, -1));
     if (input && !key.ctrl && !key.meta) setPrompt((p) => p + input);
   });
@@ -216,19 +393,46 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const menu = focus === 'menu' && h(Box, { flexDirection: 'column', alignSelf: 'flex-end', borderStyle: 'round', borderColor: 'gray', paddingX: 1 },
     options(CHIPS[chip]).map((o, i) => h(Text, { key: String(o), inverse: i === menuIdx }, ` ${o ?? 'default'} `)));
 
-  const panelW = columns - 2 - (big ? EMBLEM_W + 2 : 0);
+  const panelW = columns - 2 - (big ? emblemW + 2 : 0);
+  const busy = Boolean(conv.current.turn);
+  const promptBox = h(Box, { borderStyle: 'round', borderColor: focus === 'prompt' ? AGENT_COLOR[target.agent] : 'gray', paddingX: 1, marginTop: 1 },
+    h(Text, { color: AGENT_COLOR[target.agent] }, '❯ '),
+    prompt ? h(Text, null, prompt) : h(Text, { dimColor: true }, chatOn ? (busy ? `${conv.current.last?.agent || target.agent} is working… Esc stops it` : 'Message') : 'Describe a task, or press Enter to start empty'),
+    focus === 'prompt' && h(Text, { inverse: true }, ' '));
+  const header = h(Box, { justifyContent: 'space-between' },
+    big ? h(Box) : h(Logo),
+    h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
+      chipBar,
+      h(Text, { dimColor: true }, route ? `route: ${route.name}` : Object.keys(override).length ? 'manual' : 'from config'),
+      h(Text, { dimColor: true }, cwd)));
+
+  if (chatOn) {
+    // Header 3 rows, prompt box 4, footer 2, plus 1 spare. The transcript gets the rest.
+    const menuH = focus === 'menu' ? options(CHIPS[chip]).length + 2 : 0;
+    const height = Math.max(3, (stdout?.rows || 30) - 10 - menuH);
+    const lines = chatLines(conv.current.entries, panelW);
+    const end = Math.max(0, lines.length - scroll);
+    const shown = lines.slice(Math.max(0, end - height), end);
+    const panelChat = h(Box, { flexDirection: 'column', width: panelW },
+      header,
+      menu,
+      h(Box, { flexDirection: 'column', height, marginTop: 0 },
+        shown.length ? shown.map((l, i) => h(Text, { key: i, bold: l.bold, color: l.color, dimColor: l.dim, wrap: 'truncate' }, l.text || ' '))
+          : h(Text, { dimColor: true }, 'New chat. Each message goes to the agent in the top right. Routes can pick another one per message.')),
+      promptBox,
+      h(Text, { dimColor: true, wrap: 'truncate' },
+        focus === 'chips' || focus === 'menu' ? '←→ pick · Enter open/choose · Esc back · or click'
+          : `Enter send · Tab agent/account/model/effort · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
+    const active = conv.current.turn ? conv.current.last?.agent : null;
+    return h(Box, { paddingX: 1, width: columns },
+      big && h(Hydra, { active: override.agent || route?.agent || active || target.agent, small: emblemW === SMALL_W }),
+      panelChat);
+  }
+
   const panel = h(Box, { flexDirection: 'column', width: panelW },
-    h(Box, { justifyContent: 'space-between' },
-      big ? h(Box) : h(Logo),
-      h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
-        chipBar,
-        h(Text, { dimColor: true }, route ? `route: ${route.name}` : Object.keys(override).length ? 'manual' : 'from config'),
-        h(Text, { dimColor: true }, cwd))),
+    header,
     menu,
-    h(Box, { borderStyle: 'round', borderColor: focus === 'prompt' ? AGENT_COLOR[target.agent] : 'gray', paddingX: 1, marginTop: 1 },
-      h(Text, { color: AGENT_COLOR[target.agent] }, '❯ '),
-      prompt ? h(Text, null, prompt) : h(Text, { dimColor: true }, 'Describe a task, or press Enter to start empty'),
-      focus === 'prompt' && h(Text, { inverse: true }, ' ')),
+    promptBox,
     h(Box, { flexDirection: 'column', marginTop: 1 },
       h(Text, { bold: true }, 'Recent sessions'),
       recent.length
@@ -244,7 +448,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
           : focus === 'chips' || focus === 'menu' ? '←→ pick · Enter open/choose · Esc back · or click'
           : 'Enter start · Tab or click to change agent/account/model/effort · ↓ sessions · Ctrl+R reset · Esc quit')));
   return h(Box, { paddingX: 1, width: columns },
-    big && h(Hydra, { active: override.agent || route?.agent || null }),
+    big && h(Hydra, { active: override.agent || route?.agent || null, small: emblemW === SMALL_W }),
     panel);
 }
 

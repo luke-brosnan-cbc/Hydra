@@ -31,13 +31,30 @@ hydra sync-skills   # install the handoff and hydra-switch skills for every agen
 Run `hydra` in a project folder.
 
 - The top right shows four pickers: agent, account, model and effort. Hydra fills them from your config and from the route that matches your prompt. To change one, click it, or press Tab, use the arrow keys and press Enter. Ctrl+R resets the pickers to automatic.
-- Type a task and press Enter. Hydra starts the chosen agent with that prompt.
+- Type a task and press Enter. The chat opens in the same screen.
 - Press the down arrow to pick a recent session from any agent or account. Enter resumes it natively. `h` hands it off to the agent in the pickers.
 - The usage panel shows the 5-hour and weekly use of each account.
 
-When the agent exits, you return to the home screen. Esc quits.
+## The chat
 
-The hydra on the left shows the selected agent. It is orange with a starburst on its chest for Claude, white with a knot for Codex, and blue with a star for Antigravity. Before you choose an agent, it shows a moving gradient. The hydra needs a terminal at least 105 columns wide. In a narrower terminal, a small wordmark shows instead.
+The chat stays in Hydra. The agents never show their own screens. Hydra runs each message through the agent's headless mode (`claude -p`, `codex exec`, `agy --print`) and shows the reply, tool calls and errors in its own transcript.
+
+- Each message goes to the agent, account, model and effort in the pickers. A route that matches the message can choose them. To change them between messages, use the pickers.
+- With the same agent, Hydra continues its native session. If the account changes, Hydra copies the session file into the other account first, so the full history moves with it. This works for Claude and Codex. Antigravity keeps its history elsewhere.
+- When the agent changes, the new agent gets a handover with the message. The handover has three parts: the handover note, the last 3 exchanges word for word, and the git state. Before the first note is ready, it gets the last 40k characters of the chat instead.
+- Hydra keeps the handover note up to date. After each reply, Claude Haiku adds the new messages to the note in the background, on the Claude account with the most room. It runs with no tools, no hooks and no saved session, so one update costs about 1,000 tokens. Ctrl+O shows the note.
+- When the account picker is on `auto`, the account follows usage. A chat stays on its account until the account passes 90% of a usage window. Then it moves to the account of the same agent with the most room. If all of them are full and you did not pick the agent by hand, it moves to another agent.
+- If a reply fails on a usage limit, Hydra sends the same message again on the next account.
+- To add a second account, run `hydra profile add claude <name>` and log in once with `hydra claude --account <name>`.
+- When the context passes 70% (set `HYDRA_THRESHOLD` to change it), the next message starts a fresh session with the same handover. No agent compacts.
+- If an agent runs `hydra switch`, Hydra moves to that target and lets it continue.
+- Esc stops a running reply. With no reply running, Esc goes back to the home screen. PgUp and PgDn scroll. Ctrl+C quits.
+
+Headless mode cannot ask you to approve a tool. So Claude runs with `--permission-mode auto`, Codex with `--approve-for-me` and Antigravity with `--mode auto`.
+
+`hydra claude`, `hydra codex` and `hydra agy` still start the agent's own interactive screen, with the Hydra bar on the bottom row. Ctrl+] opens a switch menu there.
+
+The hydra on the left shows the selected agent. It is orange with a starburst on its chest for Claude, white with a knot for Codex, and blue with a star for Antigravity. Before you choose an agent, it shows a moving gradient. A terminal 107 columns or wider shows the large hydra. A narrower one, such as an editor panel, shows a small hydra. Below 81 columns, only a wordmark shows.
 
 The drawings are in `assets/hydra-*.txt`. After you change one, run `node tools/emblem.js` to make `src/emblem.js` again. To set the height, add a row count, for example `node tools/emblem.js 18`.
 

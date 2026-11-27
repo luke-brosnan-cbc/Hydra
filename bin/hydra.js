@@ -60,18 +60,7 @@ const override = (flags) => ({
 
 async function home() {
   const { runHome } = await import('../src/ui.js'); // loads Ink only when needed
-  const cwd = process.cwd();
-  for (;;) {
-    const r = await runHome({ cwd });
-    if (!r) return;
-    if (r.kind === 'new') await supervise(r.target, { cwd, prompt: r.prompt });
-    else if (r.kind === 'resume') await supervise(r.target, { cwd: r.session.cwd || cwd, resume: r.session.id });
-    else if (r.kind === 'handoff') {
-      const dir = r.session.cwd || cwd;
-      writeHandoff(r.session, { repoDir: dir });
-      await supervise(r.target, { cwd: dir, prompt: HANDOFF_PROMPT });
-    }
-  }
+  await runHome({ cwd: process.cwd() }); // chats run inside the home screen until the user quits
 }
 
 async function main() {
