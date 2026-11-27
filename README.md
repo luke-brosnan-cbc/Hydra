@@ -68,6 +68,22 @@ hydra codex
 hydra agy --account auto
 ```
 
+## Continue a chat on another machine
+
+Hydra saves each chat in `~/.hydra/chats` after every turn. To use a chat on more than one machine, sync that folder through a private git repo:
+
+```
+hydra chats init https://github.com/<you>/hydra-chats.git
+```
+
+Run the same command on each machine. After that, Hydra pulls the chats when it starts and pushes them after each turn and when you quit. Saved chats show at the top of "Recent sessions". A chat from another machine has that machine's name in brackets.
+
+When you open a chat on the machine that ran it, the agent resumes its own session. On another machine, the agent starts a new session and gets the handover: the note, the latest messages and the git state.
+
+Hydra does not move your code. Push your work before you leave a machine. When you quit, Hydra tells you if the project has uncommitted or unpushed changes. When you open a chat, Hydra tells you if the code here is at a different commit, or in a different project.
+
+The chats hold everything you and the agents wrote, including file paths and code. Keep the repo private.
+
 ## Switching in the middle of a task
 
 Ask the agent to switch, for example "switch to codex" or "use another account". The `hydra-switch` skill tells it to write `HANDOFF.md` and then run one command:

@@ -1,3 +1,4 @@
+import os from 'node:os';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout } from 'ink';
 import { AGENTS, loadConfig, listAccounts, findBoundProfile } from './profiles.js';
@@ -6,6 +7,7 @@ import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, loadOf } from './usage.js';
 import { listSessions } from './adapters.js';
+import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 
 const h = React.createElement;
@@ -147,7 +149,7 @@ function ago(ms) {
   return m < 60 ? `${m}m` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
 }
 
-export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote }) {
+export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir() }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [, setSize] = useState(0);
@@ -175,11 +177,15 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const [chatOn, setChatOn] = useState(false);
   const [, bump] = useState(0);
   const [scroll, setScroll] = useState(0);
-  const conv = useRef({ entries: [], session: null, last: null, fresh: false, turn: null, note: '', noteUpTo: 0 });
+  const conv = useRef({ id: null, entries: [], session: null, last: null, fresh: false, turn: null, note: '', noteUpTo: 0 });
   const rerender = () => bump((n) => n + 1);
   const full = useRef({}); // accounts that just hit their limit: { 'claude/work': epoch ms }
 
-  const recent = useMemo(() => sessions || listSessions({ limit: 6 }), [sessions, chatOn]);
+  // Saved Hydra chats (from any machine, when synced) first, then the agents' own sessions.
+  const recent = useMemo(() => sessions || [
+    ...listChats({ dir: chatDir }).map((chat) => ({ chat, id: chat.id, provider: chat.last?.agent || 'claude', account: chat.last?.account, pct: 0, mtimeMs: Date.parse(chat.updatedAt), title: `${chat.machine === os.hostname() ? '' : `[${chat.machine}] `}${chat.title}` })),
+    ...listSessions({ limit: 6 }),
+  ], [sessions, chatOn]);
   // Picking an account reads usage files, so do it once per agent, not on every key press.
   const picks = useMemo(() => ({}), []);
   const pick = (agent) => (picks[agent] ??= pickAccount(agent, { cfg }));
@@ -287,6 +293,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
         }
       }
       refreshNote();
+      save();
       rerender();
     };
     turn.on('exit', end);
@@ -303,11 +310,16 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     noteWriter({ note: c.note, entries: c.entries.slice(c.noteUpTo, upTo), cfg }).then((note) => {
       c.noting = false;
       if (note) Object.assign(c, { note, noteUpTo: upTo });
+      if (note && conv.current === c) save();
       if (conv.current === c && c.entries.length > upTo && note) refreshNote(); // messages arrived meanwhile
     });
   };
-  const openChat = (entries = [], session = null, last = null) => {
-    conv.current = { entries, session, last, fresh: false, turn: null, note: '', noteUpTo: 0 };
+  // Saves the chat after each turn and note update. With sync set up, it goes to the other machines too.
+  const save = () => {
+    if (saveChat(conv.current, { cwd, dir: chatDir })) pushChats(chatDir);
+  };
+  const openChat = (entries = [], session = null, last = null, saved = null) => {
+    conv.current = { id: saved?.id || newChatId(), entries, session, last, fresh: false, turn: null, note: saved?.note || '', noteUpTo: saved?.noteUpTo || 0 };
     setChatOn(true);
     setFocus('prompt');
     if (entries.length) refreshNote();
@@ -351,7 +363,13 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       if (key.escape || (key.upArrow && sel === 0)) setFocus('prompt');
       else if (key.upArrow) setSel((i) => i - 1);
       else if (key.downArrow) setSel((i) => Math.min(recent.length - 1, i + 1));
-      else if (key.return && s) {
+      else if (key.return && s?.chat) {
+        // A saved chat. On the machine that ran it, resume the native session. Elsewhere, hand it over.
+        const here = s.chat.machine === os.hostname() && s.chat.last;
+        if (here) setOverride({ agent: s.chat.last.agent, account: s.chat.last.account });
+        const notes = resumeNotes(s.chat, cwd).map((text) => ({ kind: 'notice', text }));
+        openChat([...s.chat.entries, ...notes], here ? s.chat.session : null, here ? s.chat.last : null, s.chat);
+      } else if (key.return && s) {
         // Resume: same agent and account, same native session.
         const account = s.account || 'default';
         setOverride({ agent: s.provider, account });
@@ -475,6 +493,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
 // Full-screen home. Resolves with { kind, target, prompt?, session? } or null when the user quits.
 export async function runHome(props = {}) {
   let result = null;
+  const pullError = pullChats(); // chats from other machines
   const tty = process.stdout.isTTY;
   if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1000h\x1b[?1006h');
   const app = render(h(Home, { ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
@@ -483,5 +502,9 @@ export async function runHome(props = {}) {
   } finally {
     if (tty) process.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?1049l');
   }
+  if (pullError) console.error(pullError);
+  pushChats(chatsDir(), { wait: true });
+  const warn = codeWarning(props.cwd || process.cwd());
+  if (warn) console.error(warn);
   return result;
 }
