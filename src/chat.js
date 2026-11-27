@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { EventEmitter } from 'node:events';
@@ -6,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { AGENTS, accountEnv, getHydraHome, loadConfig, listAccounts } from './profiles.js';
 import { accountRoots } from './adapters.js';
 import { claudeLaunchSettings } from './launch.js';
-import { recordClaudeUsage, readUsage, loadOf } from './usage.js';
+import { recordClaudeUsage, readUsage, loadOf, pickAccount } from './usage.js';
 
 // Hydra's own chat: each message runs the agent headless (no screen of its own) and streams events back.
 // Tool approvals cannot be asked in this mode, so each agent runs in its automatic mode.
@@ -145,16 +146,64 @@ function recordUsage(account, info, hydraHome) {
   recordClaudeUsage(account, { five_hour: pick('five_hour'), seven_day: pick('seven_day') }, { hydraHome });
 }
 
-// When the agent or account changes, the new session starts with the conversation so far.
-// shortcut: the last 40k characters of the transcript, not a summary; upgrade if long chats lose their start.
-export function withContext(entries, prompt, max = 40000) {
-  const text = entries
-    .filter((e) => e.kind === 'user' || e.kind === 'text')
-    .map((e) => `${e.kind === 'user' ? 'User' : 'Assistant'}: ${e.text.trim()}`)
-    .join('\n\n')
-    .slice(-max);
-  if (!text) return prompt;
-  return `This conversation started with another agent or session. Here it is so far:\n\n<conversation>\n${text}\n</conversation>\n\nContinue it. The user's new message:\n\n${prompt}`;
+// Transcript entries as plain text for another model. Tool calls stay as one short line each.
+export function transcriptText(entries) {
+  return entries
+    .map((e) => (e.kind === 'user' ? `User: ${e.text.trim()}` : e.kind === 'text' ? `Assistant: ${e.text.trim()}` : e.kind === 'tool' ? `(tool: ${e.tool}${e.detail ? ` ${e.detail}` : ''})` : ''))
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+// The rolling handover note. After each reply, a cheap model folds the new messages into the note, so a
+// switch never waits and never sends the whole chat. It runs with no tools, no saved session and no hooks.
+// shortcut: always Claude Haiku on the Claude account with most room; if that fails, the note just lags.
+const NOTE_SYSTEM = `You keep a running handover note for a conversation between a user and an AI agent. A different agent with no other context will use it to take over at any moment.
+Output only the updated note, in Markdown, under 350 words, with these headings: Objective, Decisions, Done, Files, Open problems, Next step.
+Keep exact names, paths, numbers, commands and the user's stated preferences. Remove what is out of date. Do not invent anything.`;
+export function updateNote({ note = '', entries, cfg = loadConfig(), account = pickAccount('claude', { cfg }), cwd = os.tmpdir() }) {
+  const text = transcriptText(entries).slice(-30000);
+  if (!text) return Promise.resolve(null);
+  const prompt = `Current note:\n<note>\n${note || '(none yet)'}\n</note>\n\nNew messages:\n<messages>\n${text}\n</messages>`;
+  const args = ['-p', '--model', 'haiku', '--tools', '', '--no-session-persistence', '--setting-sources', 'local', '--strict-mcp-config', '--disable-slash-commands', '--system-prompt', NOTE_SYSTEM, '--output-format', 'json', '--', prompt];
+  return new Promise((resolve) => {
+    let out = '';
+    const child = spawn('claude', args, { cwd, env: { ...process.env, ...accountEnv('claude', account, cfg) }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    child.stdout.on('data', (d) => (out += d));
+    child.on('error', () => resolve(null));
+    child.on('close', () => {
+      try {
+        const j = JSON.parse(out);
+        resolve(!j.is_error && j.result?.trim() ? j.result.trim() : null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
+function gitState(cwd) {
+  const git = (...a) => spawnSync('git', a, { cwd, encoding: 'utf8', windowsHide: true });
+  const status = git('status', '--short', '--branch');
+  if (status.status !== 0) return '';
+  return `${status.stdout.split('\n').slice(0, 30).join('\n').trim()}\n${git('log', '--oneline', '-3').stdout.trim()}`.trim();
+}
+
+// What a new agent or a fresh session gets with the user's message: the handover note, the messages the note
+// does not cover yet (at least the last 3 exchanges word for word), and the git state.
+// With no note yet (a short chat, or the note-writer failed), the last 40k characters of the chat instead.
+export function handoffPrompt({ entries, note = '', noteUpTo = 0 }, prompt, { cwd, recentChars = 12000, tailChars = 40000 } = {}) {
+  const users = entries.map((e, i) => (e.kind === 'user' ? i : -1)).filter((i) => i >= 0);
+  const from = note ? Math.min(noteUpTo, users[users.length - 3] ?? 0) : 0;
+  const recent = transcriptText(entries.slice(from)).slice(-(note ? recentChars : tailChars));
+  if (!note && !recent) return prompt;
+  const git = cwd ? gitState(cwd) : '';
+  return [
+    'This conversation started with another agent or session. You are taking over.',
+    note && `Handover note:\n<handover_note>\n${note}\n</handover_note>`,
+    recent && `${note ? 'Latest messages' : 'The conversation so far'}:\n<messages>\n${recent}\n</messages>`,
+    git && `Git state now:\n<git>\n${git}\n</git>`,
+    `Continue it. The user's new message:\n\n${prompt}`,
+  ].filter(Boolean).join('\n\n');
 }
 
 export const contextWindow = (target, tokens) => (target.agent === 'claude' ? (/\[1m\]/.test(target.model || '') || tokens > 200_000 ? 1_000_000 : 200_000) : 1_000_000);

@@ -139,7 +139,7 @@ test('home screen shows pickers, routes as you type, and chats inside Hydra', as
     setTimeout(() => turn.emit('event', { text: 'Dear team,' }) || turn.emit('event', { done: true }), 10);
     return turn;
   };
-  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], run }));
+  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], run, noteWriter: async () => null }));
   const tick = () => new Promise((r) => setTimeout(r, 60));
   await tick();
   assert.match(ui.lastFrame(), /claude ▾/);
@@ -218,14 +218,23 @@ test('chat parses each agent\'s headless events into one shape', async () => {
   assert.deepEqual(parseEvent('agy', { event: 'result', result: { status: 'SUCCESS', conversation_id: 'c1' } }), [{ session: 'c1', done: true }]);
 });
 
-test('a new agent gets the conversation so far; transcript lines fit the panel', async () => {
-  const { withContext } = await import('../src/chat.js');
+test('a new agent gets the handover note and the latest messages; transcript lines fit the panel', async () => {
+  const { handoffPrompt } = await import('../src/chat.js');
   const { chatLines } = await import('../src/ui.js');
-  assert.equal(withContext([], 'hi'), 'hi');
-  const p = withContext([{ kind: 'user', text: 'my number is 47' }, { kind: 'tool', tool: 'Bash' }, { kind: 'text', text: 'noted' }], 'what number?');
-  assert.match(p, /User: my number is 47\n\nAssistant: noted/);
-  assert.match(p, /what number\?$/);
-  assert.doesNotMatch(p, /Bash/);
+  assert.equal(handoffPrompt({ entries: [] }, 'hi'), 'hi');
+  const ex = (n) => [{ kind: 'user', text: `question ${n}` }, { kind: 'tool', tool: 'Bash', detail: 'ls' }, { kind: 'text', text: `answer ${n}` }];
+  const entries = [1, 2, 3, 4, 5].flatMap(ex);
+  // No note yet: the whole chat goes as the tail.
+  const raw = handoffPrompt({ entries }, 'next?');
+  assert.match(raw, /User: question 1\n\n\(tool: Bash ls\)\n\nAssistant: answer 1/);
+  assert.match(raw, /next\?$/);
+  // With a note covering all of it: the note, plus the last 3 exchanges word for word.
+  const p = handoffPrompt({ entries, note: 'NOTE: user wants 5 answers', noteUpTo: entries.length }, 'next?');
+  assert.match(p, /<handover_note>\nNOTE: user wants 5 answers/);
+  assert.doesNotMatch(p, /question 2/);
+  assert.match(p, /question 3[\s\S]*question 5/);
+  // A note that lags: everything after it goes word for word.
+  assert.match(handoffPrompt({ entries, note: 'old', noteUpTo: 3 }, 'x'), /question 2/);
   const lines = chatLines([{ kind: 'text', text: 'x'.repeat(25) }], 10);
   assert.deepEqual(lines.map((l) => l.text.length), [10, 10, 5]);
 });
@@ -278,7 +287,7 @@ test('a message that hits a usage limit is sent again on another account', async
     }, 5);
     return turn;
   };
-  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], run }));
+  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], run, noteWriter: async () => null }));
   const tick = () => new Promise((r) => setTimeout(r, 80));
   await tick();
   for (const ch of 'hi') ui.stdin.write(ch);

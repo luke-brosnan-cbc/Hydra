@@ -41,11 +41,12 @@ The chat stays in Hydra. The agents never show their own screens. Hydra runs eac
 
 - Each message goes to the agent, account, model and effort in the pickers. A route that matches the message can choose them. To change them between messages, use the pickers.
 - With the same agent, Hydra continues its native session. If the account changes, Hydra copies the session file into the other account first, so the full history moves with it. This works for Claude and Codex. Antigravity keeps its history elsewhere.
-- When the agent changes, the new agent gets the conversation so far with the message.
+- When the agent changes, the new agent gets a handover with the message. The handover has three parts: the handover note, the last 3 exchanges word for word, and the git state. Before the first note is ready, it gets the last 40k characters of the chat instead.
+- Hydra keeps the handover note up to date. After each reply, Claude Haiku adds the new messages to the note in the background, on the Claude account with the most room. It runs with no tools, no hooks and no saved session, so one update costs about 1,000 tokens. Ctrl+O shows the note.
 - When the account picker is on `auto`, the account follows usage. A chat stays on its account until the account passes 90% of a usage window. Then it moves to the account of the same agent with the most room. If all of them are full and you did not pick the agent by hand, it moves to another agent.
 - If a reply fails on a usage limit, Hydra sends the same message again on the next account.
 - To add a second account, run `hydra profile add claude <name>` and log in once with `hydra claude --account <name>`.
-- When the context passes 70% (set `HYDRA_THRESHOLD` to change it), the next message starts a fresh session with the conversation so far. No agent compacts.
+- When the context passes 70% (set `HYDRA_THRESHOLD` to change it), the next message starts a fresh session with the same handover. No agent compacts.
 - If an agent runs `hydra switch`, Hydra moves to that target and lets it continue.
 - Esc stops a running reply. With no reply running, Esc goes back to the home screen. PgUp and PgDn scroll. Ctrl+C quits.
 

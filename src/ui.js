@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout } from 'ink';
 import { AGENTS, loadConfig, listAccounts, findBoundProfile } from './profiles.js';
-import { runTurn, withContext, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError } from './chat.js';
+import { runTurn, handoffPrompt, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError } from './chat.js';
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, loadOf } from './usage.js';
@@ -145,7 +145,7 @@ function ago(ms) {
   return m < 60 ? `${m}m` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
 }
 
-export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn }) {
+export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const columns = stdout?.columns || 100;
@@ -165,7 +165,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const [chatOn, setChatOn] = useState(false);
   const [, bump] = useState(0);
   const [scroll, setScroll] = useState(0);
-  const conv = useRef({ entries: [], session: null, last: null, fresh: false, turn: null });
+  const conv = useRef({ entries: [], session: null, last: null, fresh: false, turn: null, note: '', noteUpTo: 0 });
   const rerender = () => bump((n) => n + 1);
   const full = useRef({}); // accounts that just hit their limit: { 'claude/work': epoch ms }
 
@@ -220,7 +220,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     setScroll(0);
     setPrompt('');
     const signalFile = signalPath();
-    const turn = run(t, { prompt: same ? text : withContext(prior, text), resume: same ? c.session : null, cwd, cfg, signalFile });
+    const turn = run(t, { prompt: same ? text : handoffPrompt({ ...c, entries: prior }, text, { cwd }), resume: same ? c.session : null, cwd, cfg, signalFile });
     c.turn = turn;
     let limited = false;
     turn.on('event', (e) => {
@@ -271,15 +271,29 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
           c.entries.push({ kind: 'error', text: err.message });
         }
       }
+      refreshNote();
       rerender();
     };
     turn.on('exit', end);
     rerender();
   };
+  // Folds new messages into the rolling handover note in the background. One update at a time.
+  const refreshNote = () => {
+    const c = conv.current;
+    const upTo = c.entries.length;
+    if (c.noting || !c.entries.slice(c.noteUpTo).some((e) => e.kind === 'text')) return;
+    c.noting = true;
+    noteWriter({ note: c.note, entries: c.entries.slice(c.noteUpTo, upTo), cfg }).then((note) => {
+      c.noting = false;
+      if (note) Object.assign(c, { note, noteUpTo: upTo });
+      if (conv.current === c && c.entries.length > upTo && note) refreshNote(); // messages arrived meanwhile
+    });
+  };
   const openChat = (entries = [], session = null, last = null) => {
-    conv.current = { entries, session, last, fresh: false, turn: null };
+    conv.current = { entries, session, last, fresh: false, turn: null, note: '', noteUpTo: 0 };
     setChatOn(true);
     setFocus('prompt');
+    if (entries.length) refreshNote();
   };
 
   useInput((input, key) => {
@@ -345,6 +359,12 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     if (key.tab) return setFocus('chips');
     if (key.ctrl && input === 'r') return setOverride({});
     if (key.ctrl && input === 'u') return setPrompt('');
+    if (chatOn && key.ctrl && input === 'o') {
+      // Show the handover note the next agent would get.
+      c.entries.push({ kind: 'notice', text: c.note ? `Handover note:\n${c.note}` : 'No handover note yet. It starts after the first reply.' });
+      setScroll(0);
+      return rerender();
+    }
     if (key.return) {
       if (!chatOn) openChat();
       if (prompt.trim()) send(prompt.trim());
@@ -394,7 +414,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       promptBox,
       h(Text, { dimColor: true, wrap: 'truncate' },
         focus === 'chips' || focus === 'menu' ? '←→ pick · Enter open/choose · Esc back · or click'
-          : `Enter send · Tab agent/account/model/effort · PgUp/PgDn scroll · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
+          : `Enter send · Tab agent/account/model/effort · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
     const active = conv.current.turn ? conv.current.last?.agent : null;
     return h(Box, { paddingX: 1, width: columns },
       big && h(Hydra, { active: override.agent || route?.agent || active || target.agent, small: emblemW === SMALL_W }),
