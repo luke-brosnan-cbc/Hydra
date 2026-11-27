@@ -148,6 +148,14 @@ function ago(ms) {
 export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
+  const [, setSize] = useState(0);
+  useEffect(() => {
+    if (!stdout?.on) return undefined;
+    // Ink keeps the old layout on resize, and the terminal rewraps the old frame. Wipe it and render at the new size.
+    const onResize = () => { if (stdout.isTTY) stdout.write('\x1b[2J\x1b[3J\x1b[H'); setSize((n) => n + 1); };
+    stdout.on('resize', onResize);
+    return () => stdout.off('resize', onResize);
+  }, [stdout]);
   const columns = stdout?.columns || 100;
   // The full hydra needs room. Short or narrow terminals get the small wordmark.
   // The emblem sits left of the panel when there is room. Otherwise the small wordmark goes on top.

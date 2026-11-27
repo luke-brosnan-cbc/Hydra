@@ -301,3 +301,21 @@ test('a message that hits a usage limit is sent again on another account', async
   assert.match(ui.lastFrame(), /hello/);
   ui.unmount();
 });
+
+test('home screen redraws at the new size when the terminal is resized', async (t) => {
+  const ui = render(React.createElement(Home, { cfg: loadConfig(mkTmp()), cwd: process.cwd(), sessions: [], noteWriter: async () => null }));
+  t.after(() => ui.unmount()); // a failed assert must not leave the animation timers running
+  const tick = () => new Promise((r) => setTimeout(r, 60));
+  const widest = () => Math.max(...ui.lastFrame().split('\n').map((l) => [...l].length));
+  await tick();
+  assert.ok(widest() <= 100);
+  let cols = 140;
+  Object.defineProperty(ui.stdout, 'columns', { get: () => cols });
+  ui.stdout.emit('resize');
+  await tick();
+  assert.ok(widest() > 100, `frame still ${widest()} wide`);
+  cols = 60;
+  ui.stdout.emit('resize');
+  await tick();
+  assert.ok(widest() <= 60, `frame ${widest()} wide in 60 columns`);
+});
