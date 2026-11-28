@@ -73,6 +73,7 @@ export function getSkillTargets({ home = os.homedir(), hydraHome = getHydraHome(
   const targets = [
     path.join(home, '.claude', 'skills'),
     path.join(home, '.codex', 'skills'),
+    path.join(home, '.gemini', 'antigravity', 'skills'),
   ];
   const cfg = loadConfig(hydraHome);
   for (const provider of ['claude', 'codex']) {
@@ -80,6 +81,8 @@ export function getSkillTargets({ home = os.homedir(), hydraHome = getHydraHome(
       targets.push(path.join(dir, 'skills'));
     }
   }
+  // An agy account's folder is its home folder (see accountEnv).
+  for (const dir of Object.values(cfg.profiles?.agy || {})) targets.push(path.join(dir, '.gemini', 'antigravity', 'skills'));
   return [...new Set(targets)];
 }
 

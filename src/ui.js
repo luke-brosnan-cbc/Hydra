@@ -189,8 +189,13 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   // Picking an account reads usage files, so do it once per agent, not on every key press.
   const picks = useMemo(() => ({}), []);
   const pick = (agent) => (picks[agent] ??= pickAccount(agent, { cfg }));
-  const target = resolveTarget({ prompt, cwd, override, cfg, pick });
-  const route = matchRoute(prompt, cfg);
+  // Routes pick only the first message's target. After that the chat keeps its agent, model and effort
+  // unless you change a picker: each change makes the agent read the whole chat again without the prompt cache.
+  const last = conv.current.last;
+  const keep = last && (!override.agent || override.agent === last.agent) ? { agent: last.agent, model: last.model, effort: last.effort } : {};
+  const routed = last ? '' : prompt;
+  const target = resolveTarget({ prompt: routed, cwd, override: { ...keep, ...override }, cfg, pick });
+  const route = matchRoute(routed, cfg);
 
   const options = (field) =>
     field === 'agent' ? AGENTS
@@ -455,7 +460,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       menu,
       h(Box, { flexDirection: 'column', height, marginTop: 0 },
         shown.length ? shown.map((l, i) => h(Text, { key: i, bold: l.bold, color: l.color, dimColor: l.dim, wrap: 'truncate' }, l.text || ' '))
-          : h(Text, { dimColor: true }, 'New chat. Each message goes to the agent in the top right. Routes can pick another one per message.')),
+          : h(Text, { dimColor: true }, 'New chat. Messages go to the agent in the top right. A route can pick it for the first message.')),
       promptBox,
       h(Text, { dimColor: true, wrap: 'truncate' }, nextLine()),
       h(Text, { dimColor: true, wrap: 'truncate' },

@@ -137,7 +137,7 @@ test('home screen shows pickers, routes as you type, and chats inside Hydra', as
   const run = (target, opts) => {
     results.push({ target, prompt: opts.prompt });
     const turn = Object.assign(new EventEmitter(), { stop() {} });
-    setTimeout(() => turn.emit('event', { text: 'Dear team,' }) || turn.emit('event', { done: true }), 10);
+    setTimeout(() => (turn.emit('event', { text: 'Dear team,' }), turn.emit('event', { done: true })), 10);
     return turn;
   };
   const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], run, noteWriter: async () => null }));
@@ -157,6 +157,14 @@ test('home screen shows pickers, routes as you type, and chats inside Hydra', as
   await tick();
   assert.match(ui.lastFrame(), /❯ write an email/);
   assert.match(ui.lastFrame(), /Dear team,/);
+  // Routes pick only the first message: "fix" matches the code route, but the chat stays on sonnet.
+  for (const ch of 'fix the typo') {
+    ui.stdin.write(ch);
+    await tick();
+  }
+  ui.stdin.write('\r');
+  await tick();
+  assert.equal(results[1].target.model, 'sonnet');
   ui.unmount();
 
   assert.deepEqual(parseMouse('\x1b[<0;12;1M'), [{ button: 0, x: 12, y: 1, press: true }]);

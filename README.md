@@ -39,7 +39,7 @@ Run `hydra` in a project folder.
 
 The chat stays in Hydra. The agents never show their own screens. Hydra runs each message through the agent's headless mode (`claude -p`, `codex exec`, `agy --print`) and shows the reply, tool calls and errors in its own transcript.
 
-- Each message goes to the agent, account, model and effort in the pickers. A route that matches the message can choose them. To change them between messages, use the pickers.
+- Each message goes to the agent, account, model and effort in the pickers. A route that matches the first message can choose them. After that, the chat keeps its agent, model and effort until you change a picker. A change makes the agent read the whole chat again without the prompt cache, so change at a break between tasks.
 - With the same agent, Hydra continues its native session. If the account changes, Hydra copies the session file into the other account first, so the full history moves with it. This works for Claude and Codex. Antigravity keeps its history elsewhere.
 - When the agent changes, the new agent gets a handover with the message. The handover has three parts: the handover note, the last 3 exchanges word for word, and the git state. Before the first note is ready, it gets the last 40k characters of the chat instead.
 - Hydra keeps the handover note up to date once the chat passes 20k characters. Before that, a handover sends the whole chat. After each reply, Claude Haiku adds the new messages to the note in the background, on the Claude account with the most room. It runs with no tools, no hooks and no saved session, so one update costs about 1,000 tokens. Ctrl+O shows the note.
@@ -109,7 +109,7 @@ The hooks from `hydra hooks` do this in every Claude session:
 4. A new session loads a `HANDOFF.md` that is less than 72 hours old.
 5. A Windows notification appears when Claude needs permission or waits for input.
 
-Hydra starts Claude with `autoCompactEnabled: false`. Extra accounts get the status line and hooks of your main account. Codex and Antigravity have no hooks here. For them, `hydra watch` writes a handoff at 70% context.
+Hydra starts Claude with `autoCompactEnabled: false`. Extra accounts get the status line, hooks and plugins of your main account. A new Claude account links to the plugin folder of your main account, so the plugins install once. Codex and Antigravity have no hooks here. For them, `hydra watch` writes a handoff at 70% context.
 
 Hydra adds `HANDOFF.md` to `.git/info/exclude`, so the file does not show up in commits.
 
@@ -157,7 +157,7 @@ hydra watch --threshold 70            # handoffs for Codex and Antigravity
 hydra sync-skills --source C:\dev\Skills-repository
 ```
 
-`sync-skills` links each skill folder into Claude, Codex and every account. With `--force`, it renames a folder that is in the way to `<name>.bak-<time>` and does not delete it.
+`sync-skills` links each skill folder into Claude, Codex, Antigravity and every account. With `--force`, it renames a folder that is in the way to `<name>.bak-<time>` and does not delete it.
 
 ## Tests
 

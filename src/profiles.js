@@ -57,6 +57,10 @@ function inheritSetup(agent, dir, home = os.homedir()) {
   if (agent === 'claude') {
     const md = path.join(dir, 'CLAUDE.md');
     if (!fs.existsSync(md)) fs.writeFileSync(md, '@~/.claude/CLAUDE.md\n');
+    // Share the main account's installed plugins, so enabledPlugins (see claudeLaunchSettings) finds them.
+    const plugins = path.join(dir, 'plugins');
+    const main = path.join(home, '.claude', 'plugins');
+    if (fs.existsSync(main) && !fs.existsSync(plugins)) fs.symlinkSync(main, plugins, 'junction');
   } else if (agent === 'codex') {
     for (const f of ['config.toml', 'AGENTS.md']) {
       const src = path.join(home, '.codex', f);
