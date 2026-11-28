@@ -174,6 +174,33 @@ test('home screen shows pickers, routes as you type, and chats inside Hydra', as
   fs.rmSync(hydraHome, { recursive: true, force: true });
 });
 
+test('/resume lists every session that matches its words', async () => {
+  const hydraHome = mkTmp();
+  const cfg = loadConfig(hydraHome);
+  const now = Date.now();
+  const sessions = [
+    { id: 'a1', provider: 'claude', account: 'work', pct: 10, mtimeMs: now, title: 'budget model fix', cwd: 'C:/dev/budget' },
+    { id: 'b2', provider: 'codex', account: 'default', pct: 5, mtimeMs: now, title: 'scraper retry', cwd: 'C:/dev/scraper' },
+  ];
+  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions, run: () => null, noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 60));
+  await tick();
+  for (const ch of '/resume budget') {
+    ui.stdin.write(ch);
+    await tick();
+  }
+  ui.stdin.write('\r');
+  await tick();
+  assert.match(ui.lastFrame(), /All sessions matching "budget" \(1\)/);
+  assert.match(ui.lastFrame(), /budget model fix/);
+  assert.doesNotMatch(ui.lastFrame(), /scraper retry/);
+  ui.stdin.write('\x1b');
+  await tick();
+  assert.match(ui.lastFrame(), /scraper retry/);
+  ui.unmount();
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+});
+
 test('hydra emblem has a version per agent, all the same size', async () => {
   const { EMBLEM } = await import('../src/emblem.js');
   const size = (a) => `${a[0].length}x${a.length}`;

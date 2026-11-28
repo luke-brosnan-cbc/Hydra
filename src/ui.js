@@ -182,6 +182,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const [chip, setChip] = useState(0);
   const [menuIdx, setMenuIdx] = useState(0);
   const [sel, setSel] = useState(0);
+  // /resume [words]: null shows the few newest sessions. A string lists every chat and session that matches it.
+  const [find, setFind] = useState(null);
   // Chat: null on the home screen. Otherwise the conversation, kept in a ref because agent events arrive async.
   const [chatOn, setChatOn] = useState(false);
   const [, bump] = useState(0);
@@ -190,11 +192,16 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const rerender = () => bump((n) => n + 1);
   const full = useRef({}); // accounts that just hit their limit: { 'claude/work': epoch ms }
 
-  // Saved Hydra chats (from any machine, when synced) first, then the agents' own sessions.
-  const recent = useMemo(() => sessions || [
-    ...listChats({ dir: chatDir }).map((chat) => ({ chat, id: chat.id, provider: chat.last?.agent || 'claude', account: chat.last?.account, pct: 0, mtimeMs: Date.parse(chat.updatedAt), title: `${chat.machine === os.hostname() ? '' : `[${chat.machine}] `}${chat.title}` })),
-    ...listSessions({ limit: 6 }),
-  ], [sessions, chatOn]);
+  // Saved Hydra chats (from any machine, when synced) first, then the agents' own sessions of every account.
+  const recent = useMemo(() => {
+    const all = find !== null;
+    const list = sessions || [
+      ...listChats({ dir: chatDir, limit: all ? 500 : 4 }).map((chat) => ({ chat, id: chat.id, provider: chat.last?.agent || 'claude', account: chat.last?.account, pct: 0, mtimeMs: Date.parse(chat.updatedAt), cwd: chat.cwd, title: `${chat.machine === os.hostname() ? '' : `[${chat.machine}] `}${chat.title}` })),
+      ...listSessions({ limit: all ? 1000 : 6 }), // shortcut: reads every session file (0.4 s for 85). Index them if this gets slow.
+    ];
+    const words = (find || '').toLowerCase().split(/\s+/).filter(Boolean);
+    return list.filter((s) => words.every((w) => [s.title, s.cwd, s.provider, s.account].join(' ').toLowerCase().includes(w)));
+  }, [sessions, chatOn, find]);
   // Picking an account reads usage files, so do it once per agent, not on every key press.
   const picks = useMemo(() => ({}), []);
   const pick = (agent) => (picks[agent] ??= pickAccount(agent, { cfg }));
@@ -374,7 +381,10 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     }
     if (focus === 'sessions') {
       const s = recent[sel];
-      if (key.escape || (key.upArrow && sel === 0)) setFocus('prompt');
+      if (key.escape || (key.upArrow && sel === 0)) {
+        if (key.escape) setFind(null);
+        setFocus('prompt');
+      }
       else if (key.upArrow) setSel((i) => i - 1);
       else if (key.downArrow) setSel((i) => Math.min(recent.length - 1, i + 1));
       else if (key.return && s?.chat) {
@@ -415,6 +425,15 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       return rerender();
     }
     if (key.return) {
+      // /resume [words]: go home and list every matching chat and session, from all agents, accounts and machines.
+      const m = /^\/resume(?:\s+(.*))?$/.exec(prompt.trim());
+      if (m && !c.turn) {
+        setPrompt('');
+        setChatOn(false);
+        setFind(m[1] || '');
+        setSel(0);
+        return setFocus('sessions');
+      }
       if (!chatOn) openChat();
       if (prompt.trim()) send(prompt.trim());
       return;
@@ -475,31 +494,33 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       h(Text, { dimColor: true, wrap: 'truncate' }, nextLine()),
       h(Text, { dimColor: true, wrap: 'truncate' },
         focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
-          : `Enter send · Tab agent/account/model/effort · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
+          : `Enter send · /resume all chats · Tab pickers · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
     const active = conv.current.turn ? conv.current.last?.agent : null;
     return h(Box, { paddingX: 1, width: columns },
       big && h(Hydra, { active: override.agent || route?.agent || active || target.agent, small: emblemW === SMALL_W }),
       panelChat);
   }
 
+  const LIST_H = 12; // rows of the session list; it scrolls with the selection
+  const top = Math.max(0, Math.min(sel - LIST_H + 1, recent.length - LIST_H));
   const panel = h(Box, { flexDirection: 'column', width: panelW },
     header,
     menu,
     promptBox,
     h(Box, { flexDirection: 'column', marginTop: 1 },
-      h(Text, { bold: true }, 'Recent sessions'),
+      h(Text, { bold: true }, find === null ? 'Recent sessions  (/resume to see all)' : `All sessions${find ? ` matching "${find}"` : ''} (${recent.length})`),
       recent.length
-        ? recent.map((s, i) => h(Box, { key: `${s.provider}-${s.id}` },
+        ? recent.slice(top, top + LIST_H).map((s, j) => [s, top + j]).map(([s, i]) => h(Box, { key: `${s.provider}-${s.id}` },
             h(Text, { inverse: focus === 'sessions' && i === sel },
               h(Text, { color: AGENT_COLOR[s.provider] }, s.provider.padEnd(7)),
               `${(s.account || 'default').padEnd(10)} ${String(Math.round(s.pct)).padStart(3)}%  ${ago(s.mtimeMs).padStart(4)}  ${s.title.slice(0, Math.max(10, panelW - 32))}`)))
-        : h(Text, { dimColor: true }, 'none yet')),
+        : h(Text, { dimColor: true }, find ? 'no match' : 'none yet')),
     h(Box, { flexDirection: 'column', marginTop: 1 }, h(Text, { bold: true }, 'Usage'), h(UsagePanel, { cfg })),
     h(Box, { marginTop: 1 },
       h(Text, { dimColor: true },
         focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Esc back'
           : focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
-          : 'Enter start · Tab or click the pickers top right to choose who answers · ↓ sessions · Ctrl+R reset · Esc quit')));
+          : 'Enter start · Tab or click the pickers top right to choose who answers · ↓ sessions · /resume all · Ctrl+R reset · Esc quit')));
   return h(Box, { paddingX: 1, width: columns },
     big && h(Hydra, { active: override.agent || route?.agent || null, small: emblemW === SMALL_W }),
     panel);
