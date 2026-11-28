@@ -137,7 +137,7 @@ test('home screen shows pickers, routes as you type, and chats inside Hydra', as
   const run = (target, opts) => {
     results.push({ target, prompt: opts.prompt });
     const turn = Object.assign(new EventEmitter(), { stop() {} });
-    setTimeout(() => turn.emit('event', { text: 'Dear team,' }) || turn.emit('event', { done: true }), 10);
+    setTimeout(() => (turn.emit('event', { text: 'Dear team,' }), turn.emit('event', { done: true })), 10);
     return turn;
   };
   const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], run, noteWriter: async () => null }));
@@ -148,7 +148,7 @@ test('home screen shows pickers, routes as you type, and chats inside Hydra', as
     ui.stdin.write(ch);
     await tick();
   }
-  assert.match(ui.lastFrame(), /route: writing/);
+  assert.match(ui.lastFrame(), /set by route: writing/);
   assert.match(ui.lastFrame(), /sonnet ▾/);
   ui.stdin.write('\r');
   await tick();
@@ -157,12 +157,47 @@ test('home screen shows pickers, routes as you type, and chats inside Hydra', as
   await tick();
   assert.match(ui.lastFrame(), /❯ write an email/);
   assert.match(ui.lastFrame(), /Dear team,/);
+  // Routes pick only the first message: "fix" matches the code route, but the chat stays on sonnet.
+  for (const ch of 'fix the typo') {
+    ui.stdin.write(ch);
+    await tick();
+  }
+  ui.stdin.write('\r');
+  await tick();
+  assert.equal(results[1].target.model, 'sonnet');
   ui.unmount();
 
   assert.deepEqual(parseMouse('\x1b[<0;12;1M'), [{ button: 0, x: 12, y: 1, press: true }]);
   assert.deepEqual(parseMouse('[<0;3;5m'), [{ button: 0, x: 3, y: 5, press: false }]);
   const spans = chipColumns(['claude ▾', 'default ▾'], 40);
   assert.deepEqual(spans, [[18, 27], [29, 39]]);
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+});
+
+test('/resume lists every session that matches its words', async () => {
+  const hydraHome = mkTmp();
+  const cfg = loadConfig(hydraHome);
+  const now = Date.now();
+  const sessions = [
+    { id: 'a1', provider: 'claude', account: 'work', pct: 10, mtimeMs: now, title: 'budget model fix', cwd: 'C:/dev/budget' },
+    { id: 'b2', provider: 'codex', account: 'default', pct: 5, mtimeMs: now, title: 'scraper retry', cwd: 'C:/dev/scraper' },
+  ];
+  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions, run: () => null, noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 60));
+  await tick();
+  for (const ch of '/resume budget') {
+    ui.stdin.write(ch);
+    await tick();
+  }
+  ui.stdin.write('\r');
+  await tick();
+  assert.match(ui.lastFrame(), /All sessions matching "budget" \(1\)/);
+  assert.match(ui.lastFrame(), /budget model fix/);
+  assert.doesNotMatch(ui.lastFrame(), /scraper retry/);
+  ui.stdin.write('\x1b');
+  await tick();
+  assert.match(ui.lastFrame(), /scraper retry/);
+  ui.unmount();
   fs.rmSync(hydraHome, { recursive: true, force: true });
 });
 

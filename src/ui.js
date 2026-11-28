@@ -29,7 +29,16 @@ export function parseMouse(input) {
   return [...input.matchAll(MOUSE_RE)].map((m) => ({ button: Number(m[1]), x: Number(m[2]), y: Number(m[3]), press: m[4] === 'M' }));
 }
 
-export const chipLabel = (field, value) => `${value ?? 'default'} ▾`;
+// What each picker sets, shown above its menu and in the footer while it has focus.
+export const CHIP_HELP = {
+  agent: 'agent: who answers (claude, codex or agy)',
+  account: 'account: which login. auto = most usage left',
+  model: "model: default = the agent's own default",
+  effort: 'effort: higher = slower, more tokens',
+};
+// "default" is the agent's normal login, so call it "main" on screen.
+const show = (field, value) => (field === 'account' && value === 'default' ? 'main' : value ?? 'default');
+export const chipLabel = (field, value) => `${field}: ${show(field, value)} ▾`;
 
 // 1-based columns of each chip on the header row. Chips sit right-aligned, one space apart, before 1 column of padding.
 export function chipColumns(labels, columns) {
@@ -166,13 +175,15 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   // Large emblem in a wide terminal, small one in a narrower one (an editor panel), wordmark below that.
   const emblemW = columns >= EMBLEM_W + 2 + PANEL_MIN + 8 ? EMBLEM_W : columns >= SMALL_W + 2 + PANEL_MIN ? SMALL_W : 0;
   const big = emblemW > 0;
-  const menuTop = (big ? 3 : LOGO.length) + 2; // first menu item row, below the menu's top border
+  const menuTop = (big ? 3 : LOGO.length) + 3; // first menu item row, below the menu's top border and help line
   const [prompt, setPrompt] = useState('');
   const [override, setOverride] = useState({});
   const [focus, setFocus] = useState('prompt'); // prompt | chips | menu | sessions
   const [chip, setChip] = useState(0);
   const [menuIdx, setMenuIdx] = useState(0);
   const [sel, setSel] = useState(0);
+  // /resume [words]: null shows the few newest sessions. A string lists every chat and session that matches it.
+  const [find, setFind] = useState(null);
   // Chat: null on the home screen. Otherwise the conversation, kept in a ref because agent events arrive async.
   const [chatOn, setChatOn] = useState(false);
   const [, bump] = useState(0);
@@ -181,16 +192,26 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const rerender = () => bump((n) => n + 1);
   const full = useRef({}); // accounts that just hit their limit: { 'claude/work': epoch ms }
 
-  // Saved Hydra chats (from any machine, when synced) first, then the agents' own sessions.
-  const recent = useMemo(() => sessions || [
-    ...listChats({ dir: chatDir }).map((chat) => ({ chat, id: chat.id, provider: chat.last?.agent || 'claude', account: chat.last?.account, pct: 0, mtimeMs: Date.parse(chat.updatedAt), title: `${chat.machine === os.hostname() ? '' : `[${chat.machine}] `}${chat.title}` })),
-    ...listSessions({ limit: 6 }),
-  ], [sessions, chatOn]);
+  // Saved Hydra chats (from any machine, when synced) first, then the agents' own sessions of every account.
+  const recent = useMemo(() => {
+    const all = find !== null;
+    const list = sessions || [
+      ...listChats({ dir: chatDir, limit: all ? 500 : 4 }).map((chat) => ({ chat, id: chat.id, provider: chat.last?.agent || 'claude', account: chat.last?.account, pct: 0, mtimeMs: Date.parse(chat.updatedAt), cwd: chat.cwd, title: `${chat.machine === os.hostname() ? '' : `[${chat.machine}] `}${chat.title}` })),
+      ...listSessions({ limit: all ? 1000 : 6 }), // shortcut: reads every session file (0.4 s for 85). Index them if this gets slow.
+    ];
+    const words = (find || '').toLowerCase().split(/\s+/).filter(Boolean);
+    return list.filter((s) => words.every((w) => [s.title, s.cwd, s.provider, s.account].join(' ').toLowerCase().includes(w)));
+  }, [sessions, chatOn, find]);
   // Picking an account reads usage files, so do it once per agent, not on every key press.
   const picks = useMemo(() => ({}), []);
   const pick = (agent) => (picks[agent] ??= pickAccount(agent, { cfg }));
-  const target = resolveTarget({ prompt, cwd, override, cfg, pick });
-  const route = matchRoute(prompt, cfg);
+  // Routes pick only the first message's target. After that the chat keeps its agent, model and effort
+  // unless you change a picker: each change makes the agent read the whole chat again without the prompt cache.
+  const last = conv.current.last;
+  const keep = last && (!override.agent || override.agent === last.agent) ? { agent: last.agent, model: last.model, effort: last.effort } : {};
+  const routed = last ? '' : prompt;
+  const target = resolveTarget({ prompt: routed, cwd, override: { ...keep, ...override }, cfg, pick });
+  const route = matchRoute(routed, cfg);
 
   const options = (field) =>
     field === 'agent' ? AGENTS
@@ -360,7 +381,10 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     }
     if (focus === 'sessions') {
       const s = recent[sel];
-      if (key.escape || (key.upArrow && sel === 0)) setFocus('prompt');
+      if (key.escape || (key.upArrow && sel === 0)) {
+        if (key.escape) setFind(null);
+        setFocus('prompt');
+      }
       else if (key.upArrow) setSel((i) => i - 1);
       else if (key.downArrow) setSel((i) => Math.min(recent.length - 1, i + 1));
       else if (key.return && s?.chat) {
@@ -401,6 +425,15 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       return rerender();
     }
     if (key.return) {
+      // /resume [words]: go home and list every matching chat and session, from all agents, accounts and machines.
+      const m = /^\/resume(?:\s+(.*))?$/.exec(prompt.trim());
+      if (m && !c.turn) {
+        setPrompt('');
+        setChatOn(false);
+        setFind(m[1] || '');
+        setSel(0);
+        return setFocus('sessions');
+      }
       if (!chatOn) openChat();
       if (prompt.trim()) send(prompt.trim());
       return;
@@ -418,7 +451,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   }));
 
   const menu = focus === 'menu' && h(Box, { flexDirection: 'column', alignSelf: 'flex-end', borderStyle: 'round', borderColor: 'gray', paddingX: 1 },
-    options(CHIPS[chip]).map((o, i) => h(Text, { key: String(o), inverse: i === menuIdx }, ` ${o ?? 'default'} `)));
+    h(Text, { dimColor: true }, CHIP_HELP[CHIPS[chip]]),
+    options(CHIPS[chip]).map((o, i) => h(Text, { key: String(o), inverse: i === menuIdx }, ` ${show(CHIPS[chip], o)} `)));
 
   const panelW = columns - 2 - (big ? emblemW + 2 : 0);
   // What Enter will do: the same choice send() makes, without side effects.
@@ -440,12 +474,12 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     big ? h(Box) : h(Logo),
     h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
       chipBar,
-      h(Text, { dimColor: true }, route ? `route: ${route.name}` : Object.keys(override).length ? 'manual' : 'from config'),
+      h(Text, { dimColor: true }, route ? `set by route: ${route.name}` : Object.keys(override).length ? 'set by you' : last ? 'kept from this chat' : 'from ~/.hydra/config.json'),
       h(Text, { dimColor: true }, cwd)));
 
   if (chatOn) {
     // Header 3 rows, prompt box 4, next line 1, footer 2, plus 1 spare. The transcript gets the rest.
-    const menuH = focus === 'menu' ? options(CHIPS[chip]).length + 2 : 0;
+    const menuH = focus === 'menu' ? options(CHIPS[chip]).length + 3 : 0;
     const height = Math.max(3, (stdout?.rows || 30) - 11 - menuH);
     const lines = chatLines(conv.current.entries, panelW);
     const end = Math.max(0, lines.length - scroll);
@@ -455,36 +489,38 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       menu,
       h(Box, { flexDirection: 'column', height, marginTop: 0 },
         shown.length ? shown.map((l, i) => h(Text, { key: i, bold: l.bold, color: l.color, dimColor: l.dim, wrap: 'truncate' }, l.text || ' '))
-          : h(Text, { dimColor: true }, 'New chat. Each message goes to the agent in the top right. Routes can pick another one per message.')),
+          : h(Text, { dimColor: true }, 'New chat. Messages go to the agent in the top right. A route can pick it for the first message.')),
       promptBox,
       h(Text, { dimColor: true, wrap: 'truncate' }, nextLine()),
       h(Text, { dimColor: true, wrap: 'truncate' },
-        focus === 'chips' || focus === 'menu' ? '←→ pick · Enter open/choose · Esc back · or click'
-          : `Enter send · Tab agent/account/model/effort · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
+        focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
+          : `Enter send · /resume all chats · Tab pickers · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
     const active = conv.current.turn ? conv.current.last?.agent : null;
     return h(Box, { paddingX: 1, width: columns },
       big && h(Hydra, { active: override.agent || route?.agent || active || target.agent, small: emblemW === SMALL_W }),
       panelChat);
   }
 
+  const LIST_H = 12; // rows of the session list; it scrolls with the selection
+  const top = Math.max(0, Math.min(sel - LIST_H + 1, recent.length - LIST_H));
   const panel = h(Box, { flexDirection: 'column', width: panelW },
     header,
     menu,
     promptBox,
     h(Box, { flexDirection: 'column', marginTop: 1 },
-      h(Text, { bold: true }, 'Recent sessions'),
+      h(Text, { bold: true }, find === null ? 'Recent sessions  (/resume to see all)' : `All sessions${find ? ` matching "${find}"` : ''} (${recent.length})`),
       recent.length
-        ? recent.map((s, i) => h(Box, { key: `${s.provider}-${s.id}` },
+        ? recent.slice(top, top + LIST_H).map((s, j) => [s, top + j]).map(([s, i]) => h(Box, { key: `${s.provider}-${s.id}` },
             h(Text, { inverse: focus === 'sessions' && i === sel },
               h(Text, { color: AGENT_COLOR[s.provider] }, s.provider.padEnd(7)),
               `${(s.account || 'default').padEnd(10)} ${String(Math.round(s.pct)).padStart(3)}%  ${ago(s.mtimeMs).padStart(4)}  ${s.title.slice(0, Math.max(10, panelW - 32))}`)))
-        : h(Text, { dimColor: true }, 'none yet')),
+        : h(Text, { dimColor: true }, find ? 'no match' : 'none yet')),
     h(Box, { flexDirection: 'column', marginTop: 1 }, h(Text, { bold: true }, 'Usage'), h(UsagePanel, { cfg })),
     h(Box, { marginTop: 1 },
       h(Text, { dimColor: true },
         focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Esc back'
-          : focus === 'chips' || focus === 'menu' ? '←→ pick · Enter open/choose · Esc back · or click'
-          : 'Enter start · Tab or click to change agent/account/model/effort · ↓ sessions · Ctrl+R reset · Esc quit')));
+          : focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
+          : 'Enter start · Tab or click the pickers top right to choose who answers · ↓ sessions · /resume all · Ctrl+R reset · Esc quit')));
   return h(Box, { paddingX: 1, width: columns },
     big && h(Hydra, { active: override.agent || route?.agent || null, small: emblemW === SMALL_W }),
     panel);

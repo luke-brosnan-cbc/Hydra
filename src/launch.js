@@ -13,7 +13,7 @@ export const HANDOFF_PROMPT =
   'Continue the task in HANDOFF.md, written by the previous session. Check it against the current git state first.';
 
 // Claude settings for Hydra-launched sessions: never auto-compact (Hydra hands off instead).
-// Extra accounts also get the main account's status line and hooks.
+// Extra accounts also get the main account's status line, hooks and plugins.
 export function claudeLaunchSettings(account, hydraHome, home = os.homedir()) {
   const settings = { autoCompactEnabled: false };
   if (account !== 'default') {
@@ -21,6 +21,8 @@ export function claudeLaunchSettings(account, hydraHome, home = os.homedir()) {
       const main = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8'));
       if (main.statusLine) settings.statusLine = main.statusLine;
       if (main.hooks) settings.hooks = main.hooks;
+      if (main.enabledPlugins) settings.enabledPlugins = main.enabledPlugins;
+      if (main.extraKnownMarketplaces) settings.extraKnownMarketplaces = main.extraKnownMarketplaces;
     } catch {
       // no main settings yet
     }

@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
+import path from 'node:path';
 import pty from 'node-pty';
 
 // Runs an agent inside a pseudo-terminal that Hydra owns. The agent gets every row but the last.
@@ -31,7 +32,8 @@ export const askToSwitch = (command) => `Write HANDOFF.md for the current task, 
 export function hostAgent({ cmd, args, env, cwd, bar, stdin = process.stdin, stdout = process.stdout }) {
   const size = () => ({ cols: stdout.columns || 100, rows: Math.max(5, (stdout.rows || 30) - 1) });
   const { cols, rows } = size();
-  const [file, argv] = process.platform === 'win32' ? ['cmd.exe', ['/d', '/s', '/c', [cmd, ...quoteArgs(args)].join(' ')]] : [cmd, args];
+  // Full path to cmd.exe: node-pty's own PATH search can fail ("File not found: "), for example in an admin PowerShell.
+  const [file, argv] = process.platform === 'win32' ? [process.env.ComSpec || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe'),['/d', '/s', '/c', [cmd, ...quoteArgs(args)].join(' ')]] : [cmd, args];
   const term = pty.spawn(file, argv, { name: 'xterm-256color', cols, rows, cwd, env });
 
   const child = new EventEmitter();
