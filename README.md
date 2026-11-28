@@ -42,7 +42,9 @@ The chat stays in Hydra. The agents never show their own screens. Hydra runs eac
 - Each message goes to the agent, account, model and effort in the pickers. A route that matches the message can choose them. To change them between messages, use the pickers.
 - With the same agent, Hydra continues its native session. If the account changes, Hydra copies the session file into the other account first, so the full history moves with it. This works for Claude and Codex. Antigravity keeps its history elsewhere.
 - When the agent changes, the new agent gets a handover with the message. The handover has three parts: the handover note, the last 3 exchanges word for word, and the git state. Before the first note is ready, it gets the last 40k characters of the chat instead.
-- Hydra keeps the handover note up to date. After each reply, Claude Haiku adds the new messages to the note in the background, on the Claude account with the most room. It runs with no tools, no hooks and no saved session, so one update costs about 1,000 tokens. Ctrl+O shows the note.
+- Hydra keeps the handover note up to date once the chat passes 20k characters. Before that, a handover sends the whole chat. After each reply, Claude Haiku adds the new messages to the note in the background, on the Claude account with the most room. It runs with no tools, no hooks and no saved session, so one update costs about 1,000 tokens. Ctrl+O shows the note.
+- A line under the message box shows where Enter will send the message: agent, account, and whether it resumes the session or starts a new one with a handover.
+- If an agent hits a usage limit after it has run tools, the retry tells the next agent what already ran. The next agent checks `git diff` before it redoes anything.
 - When the account picker is on `auto`, the account follows usage. A chat stays on its account until the account passes 90% of a usage window. Then it moves to the account of the same agent with the most room. If all of them are full and you did not pick the agent by hand, it moves to another agent.
 - If a reply fails on a usage limit, Hydra sends the same message again on the next account.
 - To add a second account, run `hydra profile add claude <name>` and log in once with `hydra claude --account <name>`.
@@ -65,6 +67,22 @@ hydra claude "fix the login bug" --account work --model opus --effort high
 hydra codex
 hydra agy --account auto
 ```
+
+## Continue a chat on another machine
+
+Hydra saves each chat in `~/.hydra/chats` after every turn. To use a chat on more than one machine, sync that folder through a private git repo:
+
+```
+hydra chats init https://github.com/<you>/hydra-chats.git
+```
+
+Run the same command on each machine. After that, Hydra pulls the chats when it starts and pushes them after each turn and when you quit. Saved chats show at the top of "Recent sessions". A chat from another machine has that machine's name in brackets.
+
+When you open a chat on the machine that ran it, the agent resumes its own session. On another machine, the agent starts a new session and gets the handover: the note, the latest messages and the git state.
+
+Hydra does not move your code. Push your work before you leave a machine. When you quit, Hydra tells you if the project has uncommitted or unpushed changes. When you open a chat, Hydra tells you if the code here is at a different commit, or in a different project.
+
+The chats hold everything you and the agents wrote, including file paths and code. Keep the repo private.
 
 ## Switching in the middle of a task
 

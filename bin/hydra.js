@@ -41,6 +41,8 @@ function help() {
   hydra                                  home screen: prompt, agent/account/model/effort pickers, sessions, usage
   hydra <claude|codex|agy> [prompt]      start an agent directly [--account a|auto] [--model m] [--effort e]
   hydra switch <agent|next|fresh|route>  (from inside an agent) hand the task to another agent, account or session
+  hydra chats init <git url>             sync chats through that (private) repo, to continue them on another machine
+  hydra chats                            saved chats, newest first
   hydra accounts                         usage per account
   hydra status [--provider p] [--limit 10]
   hydra search <query> [--provider p]
@@ -93,6 +95,17 @@ async function main() {
     }
     requestSwitch(req);
     console.log('Hydra will end this session and continue from HANDOFF.md. Stop here.');
+    return;
+  }
+
+  if (cmd === 'chats') {
+    const { initChats, listChats, chatsDir } = await import('../src/chats.js');
+    if (rest[0] === 'init') {
+      if (!rest[1]) throw new Error('Usage: hydra chats init <git url of a private repo>');
+      initChats(rest[1]);
+      return console.log(`${chatsDir()} now syncs with ${rest[1]}. Run the same command on your other machine.`);
+    }
+    for (const c of listChats({ limit: 20 })) console.log(`${c.updatedAt.slice(0, 16).replace('T', ' ')}  ${c.machine.padEnd(16)} ${(c.last?.agent || '').padEnd(7)} ${c.title}`);
     return;
   }
 

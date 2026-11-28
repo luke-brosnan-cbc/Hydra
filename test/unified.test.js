@@ -14,6 +14,7 @@ import { routeHint, promptNudge, statusline } from '../src/hooks.js';
 import { Home, parseMouse, chipColumns } from '../src/ui.js';
 
 const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-test-'));
+process.env.HYDRA_HOME = mkTmp(); // keep saved chats and usage files out of the real ~/.hydra
 
 function cfgWith(hydraHome, accounts = {}) {
   const cfg = loadConfig(hydraHome);
@@ -318,4 +319,87 @@ test('home screen redraws at the new size when the terminal is resized', async (
   ui.stdout.emit('resize');
   await tick();
   assert.ok(widest() <= 60, `frame ${widest()} wide in 60 columns`);
+});
+
+test('a Codex turn reports its context from the transcript, with the model window', async () => {
+  const { codexContext } = await import('../src/chat.js');
+  const home = mkTmp();
+  const dir = path.join(home, '.codex', 'sessions', '2026', '11', '27');
+  fs.mkdirSync(dir, { recursive: true });
+  const info = { last_token_usage: { total_tokens: 150000 }, model_context_window: 258400 };
+  fs.writeFileSync(path.join(dir, 'rollout-2026-11-27-th1.jsonl'), `${JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info } })}\n`);
+  const cfg = loadConfig(mkTmp());
+  assert.deepEqual(codexContext('th1', 'default', cfg, home), { context: 150000, window: 258400 });
+  assert.equal(codexContext('missing', 'default', cfg, home), null);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('past the context threshold the next message starts fresh; the Next line says so', async () => {
+  const { EventEmitter } = await import('node:events');
+  const cfg = loadConfig(mkTmp());
+  cfg.routes = [];
+  const calls = [];
+  const run = (target, opts) => {
+    calls.push(opts);
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    setTimeout(() => {
+      turn.emit('event', { session: 's1', text: `reply ${calls.length}` });
+      turn.emit('event', { context: calls.length === 1 ? 10000 : 200000, window: 258400 });
+      turn.emit('event', { done: true });
+    }, 5);
+    return turn;
+  };
+  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], run, noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 80));
+  const say = async (msg) => {
+    for (const ch of msg) ui.stdin.write(ch);
+    await tick();
+    ui.stdin.write('\r');
+    await tick();
+    await tick();
+  };
+  await tick();
+  await say('one');
+  assert.match(ui.lastFrame(), /Next: claude · default · resume session/);
+  await say('two');
+  assert.equal(calls[1].resume, 's1');
+  assert.match(ui.lastFrame(), /context 77%/);
+  assert.match(ui.lastFrame(), /Next: claude · default · new session/);
+  await say('three');
+  assert.equal(calls[2].resume, null);
+  assert.match(calls[2].prompt, /You are taking over[\s\S]*reply 2[\s\S]*three$/);
+  ui.unmount();
+});
+
+test('a retry after partial work names what already ran; a short chat writes no note', async () => {
+  const { EventEmitter } = await import('node:events');
+  const cfg = loadConfig(mkTmp());
+  cfg.profiles.claude.work = 'x';
+  cfg.routes = [];
+  const calls = [];
+  let notes = 0;
+  const run = (target, opts) => {
+    calls.push(opts.prompt);
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    setTimeout(() => {
+      if (calls.length === 1) {
+        turn.emit('event', { tool: 'Edit', detail: 'src/a.js' });
+        turn.emit('event', { error: "You've hit your usage limit" });
+      } else turn.emit('event', { text: 'finished' });
+      turn.emit('event', { done: true });
+    }, 5);
+    return turn;
+  };
+  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], run, noteWriter: async () => (notes++, null) }));
+  const tick = () => new Promise((r) => setTimeout(r, 80));
+  await tick();
+  for (const ch of 'fix a') ui.stdin.write(ch);
+  await tick();
+  ui.stdin.write('\r');
+  for (let i = 0; i < 20 && calls.length < 2; i++) await tick();
+  await tick();
+  assert.match(calls[1], /already run: Edit src\/a\.js\. Check git diff/);
+  assert.doesNotMatch(calls[0], /already run/);
+  assert.equal(notes, 0);
+  ui.unmount();
 });

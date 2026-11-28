@@ -5,7 +5,7 @@ import readline from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { AGENTS, accountEnv, getHydraHome, loadConfig, listAccounts } from './profiles.js';
-import { accountRoots } from './adapters.js';
+import { accountRoots, parseCodexSession } from './adapters.js';
 import { claudeLaunchSettings } from './launch.js';
 import { recordClaudeUsage, readUsage, loadOf, pickAccount } from './usage.js';
 
@@ -111,6 +111,7 @@ export function runTurn(target, { prompt, resume, cwd, cfg = loadConfig(), hydra
   const turn = new EventEmitter();
   const state = {};
   let done = false;
+  let sid = resume;
   let errText = '';
   if (stdin != null) child.stdin.end(stdin);
   readline.createInterface({ input: child.stdout }).on('line', (line) => {
@@ -122,6 +123,12 @@ export function runTurn(target, { prompt, resume, cwd, cfg = loadConfig(), hydra
     }
     for (const e of parseEvent(target.agent, o, state)) {
       if (e.usage && target.agent === 'claude') recordUsage(target.account, e.usage, hydraHome);
+      if (e.session) sid = e.session;
+      // Codex's headless events carry no context size. Its transcript does, with the model's window.
+      if (e.done && target.agent === 'codex') {
+        const ctx = codexContext(sid, target.account, cfg);
+        if (ctx) turn.emit('event', ctx);
+      }
       if (e.done) done = true;
       turn.emit('event', e);
     }
@@ -206,7 +213,34 @@ export function handoffPrompt({ entries, note = '', noteUpTo = 0 }, prompt, { cw
   ].filter(Boolean).join('\n\n');
 }
 
-export const contextWindow = (target, tokens) => (target.agent === 'claude' ? (/\[1m\]/.test(target.model || '') || tokens > 200_000 ? 1_000_000 : 200_000) : 1_000_000);
+// Fallback when the agent does not report its window. Codex usually does (see codexContext).
+export const contextWindow = (target, tokens) =>
+  target.agent === 'claude' ? (/\[1m\]/.test(target.model || '') || tokens > 200_000 ? 1_000_000 : 200_000)
+  : target.agent === 'codex' ? 272_000
+  : 1_000_000;
+
+// { context, window } from a Codex session's transcript, or null if it cannot be found.
+export function codexContext(id, account, cfg = loadConfig(), home) {
+  const file = id && sessionFile('codex', id, account, cfg, home);
+  const s = file && parseCodexSession(file);
+  return s?.tokens ? { context: s.tokens, window: s.contextWindow } : null;
+}
+
+// The native transcript of session `id` under an account, or null.
+function sessionFile(agent, id, account, cfg, home) {
+  const dir = accountRoots(agent, cfg, home).find((r) => r.account === account)?.dir;
+  const find = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const f = path.join(d, e.name);
+      if (e.isDirectory() && e.name !== 'subagents') {
+        const hit = find(f);
+        if (hit) return hit;
+      } else if (e.name.endsWith('.jsonl') && e.name.includes(id)) return f;
+    }
+    return null;
+  };
+  return dir && fs.existsSync(dir) ? find(dir) : null;
+}
 
 // `hydra switch ...` run by the agent writes this file. Read and clear it after each turn.
 export function takeSignal(signalFile) {
@@ -228,18 +262,7 @@ export function moveSession(agent, id, from, to, { cfg = loadConfig(), home } = 
   const roots = accountRoots(agent, cfg, home);
   const src = roots.find((r) => r.account === from)?.dir;
   const dst = roots.find((r) => r.account === to)?.dir;
-  if (!src || !dst || !fs.existsSync(src)) return false;
-  const find = (dir) => {
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      const f = path.join(dir, e.name);
-      if (e.isDirectory() && e.name !== 'subagents') {
-        const hit = find(f);
-        if (hit) return hit;
-      } else if (e.name.endsWith('.jsonl') && e.name.includes(id)) return f;
-    }
-    return null;
-  };
-  const file = find(src);
+  const file = src && dst && sessionFile(agent, id, from, cfg, home);
   if (!file) return false;
   const rel = path.relative(src, file); // claude: <project>/<id>.jsonl, codex: YYYY/MM/DD/rollout-...-<id>.jsonl
   fs.mkdirSync(path.dirname(path.join(dst, rel)), { recursive: true });
