@@ -29,7 +29,16 @@ export function parseMouse(input) {
   return [...input.matchAll(MOUSE_RE)].map((m) => ({ button: Number(m[1]), x: Number(m[2]), y: Number(m[3]), press: m[4] === 'M' }));
 }
 
-export const chipLabel = (field, value) => `${value ?? 'default'} ▾`;
+// What each picker sets, shown above its menu and in the footer while it has focus.
+export const CHIP_HELP = {
+  agent: 'agent: who answers (claude, codex or agy)',
+  account: 'account: which login. auto = most usage left',
+  model: "model: default = the agent's own default",
+  effort: 'effort: higher = slower, more tokens',
+};
+// "default" is the agent's normal login, so call it "main" on screen.
+const show = (field, value) => (field === 'account' && value === 'default' ? 'main' : value ?? 'default');
+export const chipLabel = (field, value) => `${field}: ${show(field, value)} ▾`;
 
 // 1-based columns of each chip on the header row. Chips sit right-aligned, one space apart, before 1 column of padding.
 export function chipColumns(labels, columns) {
@@ -166,7 +175,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   // Large emblem in a wide terminal, small one in a narrower one (an editor panel), wordmark below that.
   const emblemW = columns >= EMBLEM_W + 2 + PANEL_MIN + 8 ? EMBLEM_W : columns >= SMALL_W + 2 + PANEL_MIN ? SMALL_W : 0;
   const big = emblemW > 0;
-  const menuTop = (big ? 3 : LOGO.length) + 2; // first menu item row, below the menu's top border
+  const menuTop = (big ? 3 : LOGO.length) + 3; // first menu item row, below the menu's top border and help line
   const [prompt, setPrompt] = useState('');
   const [override, setOverride] = useState({});
   const [focus, setFocus] = useState('prompt'); // prompt | chips | menu | sessions
@@ -423,7 +432,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   }));
 
   const menu = focus === 'menu' && h(Box, { flexDirection: 'column', alignSelf: 'flex-end', borderStyle: 'round', borderColor: 'gray', paddingX: 1 },
-    options(CHIPS[chip]).map((o, i) => h(Text, { key: String(o), inverse: i === menuIdx }, ` ${o ?? 'default'} `)));
+    h(Text, { dimColor: true }, CHIP_HELP[CHIPS[chip]]),
+    options(CHIPS[chip]).map((o, i) => h(Text, { key: String(o), inverse: i === menuIdx }, ` ${show(CHIPS[chip], o)} `)));
 
   const panelW = columns - 2 - (big ? emblemW + 2 : 0);
   // What Enter will do: the same choice send() makes, without side effects.
@@ -445,12 +455,12 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     big ? h(Box) : h(Logo),
     h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
       chipBar,
-      h(Text, { dimColor: true }, route ? `route: ${route.name}` : Object.keys(override).length ? 'manual' : 'from config'),
+      h(Text, { dimColor: true }, route ? `set by route: ${route.name}` : Object.keys(override).length ? 'set by you' : last ? 'kept from this chat' : 'from ~/.hydra/config.json'),
       h(Text, { dimColor: true }, cwd)));
 
   if (chatOn) {
     // Header 3 rows, prompt box 4, next line 1, footer 2, plus 1 spare. The transcript gets the rest.
-    const menuH = focus === 'menu' ? options(CHIPS[chip]).length + 2 : 0;
+    const menuH = focus === 'menu' ? options(CHIPS[chip]).length + 3 : 0;
     const height = Math.max(3, (stdout?.rows || 30) - 11 - menuH);
     const lines = chatLines(conv.current.entries, panelW);
     const end = Math.max(0, lines.length - scroll);
@@ -464,7 +474,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       promptBox,
       h(Text, { dimColor: true, wrap: 'truncate' }, nextLine()),
       h(Text, { dimColor: true, wrap: 'truncate' },
-        focus === 'chips' || focus === 'menu' ? '←→ pick · Enter open/choose · Esc back · or click'
+        focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
           : `Enter send · Tab agent/account/model/effort · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
     const active = conv.current.turn ? conv.current.last?.agent : null;
     return h(Box, { paddingX: 1, width: columns },
@@ -488,8 +498,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     h(Box, { marginTop: 1 },
       h(Text, { dimColor: true },
         focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Esc back'
-          : focus === 'chips' || focus === 'menu' ? '←→ pick · Enter open/choose · Esc back · or click'
-          : 'Enter start · Tab or click to change agent/account/model/effort · ↓ sessions · Ctrl+R reset · Esc quit')));
+          : focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
+          : 'Enter start · Tab or click the pickers top right to choose who answers · ↓ sessions · Ctrl+R reset · Esc quit')));
   return h(Box, { paddingX: 1, width: columns },
     big && h(Hydra, { active: override.agent || route?.agent || null, small: emblemW === SMALL_W }),
     panel);

@@ -30,7 +30,7 @@ hydra sync-skills   # install the handoff and hydra-switch skills for every agen
 
 Run `hydra` in a project folder.
 
-- The top right shows four pickers: agent, account, model and effort. Hydra fills them from your config and from the route that matches your prompt. To change one, click it, or press Tab, use the arrow keys and press Enter. Ctrl+R resets the pickers to automatic.
+- The top right shows four pickers. `agent` is the CLI that answers. `account` is the login it uses (`main` is your normal login, `auto` picks the one with the most usage left). `model` and `effort` go to that agent. `default` means the agent's own default. The line below the pickers tells you who set them: a route, you, this chat, or your config. Hydra fills them from your config and from the route that matches your prompt. To change one, click it, or press Tab, use the arrow keys and press Enter. Ctrl+R resets the pickers to automatic.
 - Type a task and press Enter. The chat opens in the same screen.
 - Press the down arrow to pick a recent session from any agent or account. Enter resumes it natively. `h` hands it off to the agent in the pickers.
 - The usage panel shows the 5-hour and weekly use of each account.

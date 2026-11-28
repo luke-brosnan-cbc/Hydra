@@ -148,7 +148,7 @@ test('home screen shows pickers, routes as you type, and chats inside Hydra', as
     ui.stdin.write(ch);
     await tick();
   }
-  assert.match(ui.lastFrame(), /route: writing/);
+  assert.match(ui.lastFrame(), /set by route: writing/);
   assert.match(ui.lastFrame(), /sonnet ▾/);
   ui.stdin.write('\r');
   await tick();
