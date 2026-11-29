@@ -482,3 +482,50 @@ test('the chat fits the screen, shows a spinner while working, and the wheel scr
   }
   ui.unmount();
 });
+
+test('a message sent while the agent works is queued; the spinner names the agent that runs', async () => {
+  const { EventEmitter } = await import('node:events');
+  const runs = [];
+  const run = (target, opts) => {
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    runs.push({ target, prompt: opts.prompt, turn });
+    return turn;
+  };
+  const ui = render(React.createElement(Home, { cfg: loadConfig(mkTmp()), cwd: process.cwd(), sessions: [], run, noteWriter: async () => null }));
+  try {
+    const tick = () => new Promise((r) => setTimeout(r, 60));
+    const type = async (s) => { for (const ch of s) ui.stdin.write(ch); await tick(); ui.stdin.write('\r'); await tick(); };
+    await tick();
+    await type('one');
+    await type('two');
+    assert.equal(runs.length, 1, 'second message waits');
+    assert.match(ui.lastFrame(), /queued, sends when this reply ends: two/);
+    runs[0].turn.emit('event', { done: true });
+    await tick();
+    assert.equal(runs.length, 2);
+    assert.match(runs[1].prompt, /two/);
+    runs[1].turn.emit('event', { done: true });
+    await tick();
+    // Pick codex in the agent picker: Tab, Enter opens the menu, Down to codex, Enter.
+    for (const k of ['\t', '\r', '\x1b[B', '\r']) { ui.stdin.write(k); await tick(); }
+    await type('three');
+    assert.equal(runs[2].target.agent, 'codex');
+    assert.match(ui.lastFrame(), /codex is working/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('text before a tool call is a dim step; the text after the last tool is the answer', async () => {
+  const { chatLines } = await import('../src/ui.js');
+  const lines = chatLines([
+    { kind: 'user', text: 'fix it' },
+    { kind: 'text', text: 'Checking the tests' },
+    { kind: 'tool', tool: 'Bash', detail: 'npm test' },
+    { kind: 'text', text: 'Fixed.' },
+  ], 80);
+  const step = lines.find((l) => l.text.includes('Checking'));
+  const answer = lines.find((l) => l.text.includes('Fixed.'));
+  assert.ok(step.dim && step.text.startsWith('  '), 'step is dim and indented');
+  assert.ok(!answer.dim && answer.text === 'Fixed.', 'answer is plain');
+});

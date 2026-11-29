@@ -156,8 +156,14 @@ export function editPrompt({ text, cur }, input, key) {
   if (key.backspace || key.delete) return cur ? { text: text.slice(0, cur - 1) + text.slice(cur), cur: cur - 1 } : { text, cur };
   if (isNewline(input, key)) return { text: `${text.slice(0, cur)}\n${text.slice(cur)}`, cur: cur + 1 };
   if (input && !key.ctrl && !key.meta) {
-    const s = input.replace(/\r\n?/g, '\n'); // a paste
-    return { text: text.slice(0, cur) + s + text.slice(cur), cur: cur + s.length };
+    // Fast typing, a held key or a paste arrives as one chunk: apply each character, so a run of
+    // Backspaces (\x7f\x7f) erases instead of going in as invisible text.
+    let s = { text, cur };
+    for (const ch of input.replace(/\r\n?/g, '\n')) {
+      if (ch === '\x7f' || ch === '\b') s = s.cur ? { text: s.text.slice(0, s.cur - 1) + s.text.slice(s.cur), cur: s.cur - 1 } : s;
+      else if (ch >= ' ' || ch === '\n' || ch === '\t') s = { text: s.text.slice(0, s.cur) + ch + s.text.slice(s.cur), cur: s.cur + ch.length };
+    }
+    return s;
   }
   return null;
 }
@@ -168,16 +174,30 @@ export function chatLines(entries, width) {
   const wrap = (text, style, indent = '') => {
     for (const line of wrapText(text, Math.max(10, width - indent.length))) out.push({ text: indent + line, ...style });
   };
-  for (const e of entries) {
+  // Text the agent wrote before a later tool call in the same turn is a step ("I'll check the tests"), shown dim
+  // and indented with the tools. The text after its last tool is the answer, shown plain.
+  const step = new Set();
+  let toolAfter = false;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const k = entries[i].kind;
+    if (k === 'user' || k === 'turn') toolAfter = false;
+    else if (k === 'tool') toolAfter = true;
+    else if (k === 'text' && toolAfter) step.add(i);
+  }
+  entries.forEach((e, i) => {
+    const prev = entries[i - 1];
     if (e.kind === 'user') {
       out.push({ text: '' });
       wrap(`❯ ${e.text}`, { bold: true });
     } else if (e.kind === 'turn') wrap(e.text, { color: AGENT_COLOR[e.agent], dim: true });
-    else if (e.kind === 'text') wrap(e.text.replace(/^\n+|\n+$/g, ''), {});
-    else if (e.kind === 'tool') wrap(`⏺ ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { dim: true }, '  ');
+    else if (e.kind === 'text' && step.has(i)) wrap(e.text.replace(/^\n+|\n+$/g, ''), { dim: true }, '  ');
+    else if (e.kind === 'text') {
+      if (prev?.kind === 'tool') out.push({ text: '' });
+      wrap(e.text.replace(/^\n+|\n+$/g, ''), {});
+    } else if (e.kind === 'tool') wrap(`⏺ ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { color: 'cyan', dim: true }, '  ');
     else if (e.kind === 'error') wrap(e.text, { color: 'red' });
     else wrap(e.text, { color: 'yellow' });
-  }
+  });
   return out;
 }
 
@@ -267,7 +287,13 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const autoAccount = (t) => override.account === undefined && !findBoundProfile(cfg, t.agent, cwd) && cfg.defaults.account === 'auto';
   const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined } = {}) => {
     const c = conv.current;
-    if (c.turn) return;
+    if (c.turn) {
+      // Sent while the agent works: queue it and send it when this turn ends.
+      (c.queue ||= []).push({ text, go: () => send(text, base, { auto, agentPinned }) });
+      c.entries.push({ kind: 'notice', text: `queued, sends when this reply ends: ${text}` });
+      clearPrompt();
+      return rerender();
+    }
     const t = nextTarget(base, { last: c.last, auto, agentPinned, full: full.current, cfg });
     if (retry && full.current[`${t.agent}/${t.account}`]) {
       c.entries.push({ kind: 'error', text: 'Every account is out of usage. Pick an agent or account by hand, or wait for a reset.' });
@@ -290,6 +316,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     if (!same) c.session = null;
     c.fresh = false;
     c.startedAt = Date.now();
+    c.running = t; // c.last is still the previous turn's target until this one ends
     setScroll(0);
     clearPrompt();
     const signalFile = signalPath();
@@ -346,6 +373,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       }
       refreshNote();
       save();
+      if (!req && c.queue?.length) setTimeout(c.queue.shift().go, 0);
       rerender();
     };
     turn.on('exit', end);
@@ -389,17 +417,24 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
         setFocus('menu');
       } else if (focus === 'menu' && m.y >= menuTop && m.y < menuTop + options(CHIPS[chip]).length) {
         choose(CHIPS[chip], options(CHIPS[chip])[m.y - menuTop]);
-      }
+      } else setFocus('prompt'); // a click anywhere else goes back to typing
     }
     if (parseMouse(input).length) return;
 
     if (key.ctrl && input === 'c') return finish(null);
+    // Typing while the pickers or the session list have focus goes to the prompt, so keys are never lost.
+    const typeIntoPrompt = () => {
+      if (!editPrompt(ed, input, key)) return;
+      setFocus('prompt');
+      setEd((s) => editPrompt(s, input, key) || s);
+    };
     if (focus === 'menu') {
       const opts = options(CHIPS[chip]);
       if (key.escape) setFocus('chips');
       else if (key.upArrow) setMenuIdx((i) => (i + opts.length - 1) % opts.length);
       else if (key.downArrow) setMenuIdx((i) => (i + 1) % opts.length);
       else if (key.return) choose(CHIPS[chip], opts[menuIdx]);
+      else typeIntoPrompt();
       return;
     }
     if (focus === 'chips') {
@@ -409,7 +444,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       else if (key.return || key.downArrow) {
         setMenuIdx(0);
         setFocus('menu');
-      }
+      } else typeIntoPrompt();
       return;
     }
     if (focus === 'sessions') {
@@ -432,16 +467,25 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
         setOverride({ agent: s.provider, account });
         openChat(fromSession(s), s.id, { agent: s.provider, account });
       } else if (input === 'h' && s) openChat(fromSession(s)); // hand off: the chosen agent gets the conversation
+      else typeIntoPrompt();
       return;
     }
     // prompt
     const c = conv.current;
     if (chatOn) {
       if (key.escape) {
-        if (c.turn) c.turn.stop();
-        else setChatOn(false);
+        if (c.turn) {
+          // Stop also cancels queued messages: put them back in the prompt rather than lose them.
+          const queued = (c.queue || []).map((q) => q.text);
+          c.queue = [];
+          if (queued.length) setEd((s) => { const text = [...queued, s.text].filter(Boolean).join('\n'); return { text, cur: text.length }; });
+          c.turn.stop();
+        } else setChatOn(false);
         return;
       }
+      // Up/Down scroll the chat. Some terminals also send the mouse wheel as Up/Down.
+      if (key.upArrow) return scrollBy(3);
+      if (key.downArrow) return scrollBy(-3);
       if (key.pageUp) return scrollBy(10);
       if (key.pageDown) return scrollBy(-10);
     } else {
@@ -536,7 +580,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     const c = conv.current;
     const lines = [...intro, ...chatLines(c.entries, panelW)];
     if (!c.entries.length) lines.push({ text: '' }, { text: 'New chat. Messages go to the agent in the top right. A route can pick it for the first message.', dim: true });
-    if (busy) lines.push({ text: `${SPIN[Math.floor(Date.now() / 100) % SPIN.length]} ${c.last?.agent || target.agent} is working · ${Math.round((Date.now() - (c.startedAt || Date.now())) / 1000)}s · Esc stops it`, color });
+    if (busy) lines.push({ text: `${SPIN[Math.floor(Date.now() / 100) % SPIN.length]} ${c.running?.agent || target.agent} is working · ${Math.round((Date.now() - (c.startedAt || Date.now())) / 1000)}s · Esc stops it`, color });
     maxScroll.current = Math.max(0, lines.length - height);
     const off = Math.min(scroll, maxScroll.current);
     const end = lines.length - off;
