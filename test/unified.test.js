@@ -529,3 +529,13 @@ test('text before a tool call is a dim step; the text after the last tool is the
   assert.ok(step.dim && step.text.startsWith('  '), 'step is dim and indented');
   assert.ok(!answer.dim && answer.text === 'Fixed.', 'answer is plain');
 });
+
+test('markdown tables are drawn with box lines and fit the width', async () => {
+  const { markdownLines } = await import('../src/ui.js');
+  const lines = markdownLines('| a | b |\n|---|---|\n| one | a long cell that has to wrap to fit |', 30);
+  assert.ok(lines.every((l) => l.text.length <= 30), lines.map((l) => l.text).join('\n'));
+  assert.match(lines[0].text, /^┌─+┬─+┐$/);
+  assert.ok(lines[1].bold && /│ a +│ b +│/.test(lines[1].text), 'header row');
+  assert.ok(!lines.some((l) => l.text.includes('---')), 'the separator row is not shown as text');
+  assert.deepEqual(markdownLines('- **x**', 20).map((l) => l.text), ['• x']);
+});

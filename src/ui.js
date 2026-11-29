@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout } from 'ink';
 import { AGENTS, loadConfig, listAccounts, findBoundProfile } from './profiles.js';
@@ -168,6 +169,71 @@ export function editPrompt({ text, cur }, input, key) {
   return null;
 }
 
+// shortcut: inline **bold**/__bold__ markers are dropped, not drawn bold; lines carry one style each.
+const inline = (s) => s.replace(/\*\*(.+?)\*\*|__(.+?)__/g, '$1$2');
+const ROW = /^\s*\|.*\|\s*$/;
+const RULE = /^\s*\|[\s:|-]+\|\s*$/;
+
+// A markdown table drawn with box lines. Columns shrink (widest first) and cells wrap to fit the width.
+function tableLines(block, width) {
+  const hasHeader = block.length > 1 && RULE.test(block[1]);
+  const rows = block.filter((l) => !RULE.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => inline(c.trim())));
+  const n = Math.max(...rows.map((r) => r.length));
+  const w = Array.from({ length: n }, (_, j) => Math.max(1, ...rows.map((r) => (r[j] || '').length)));
+  while (w.reduce((a, b) => a + b, 0) + 3 * n + 1 > width && Math.max(...w) > 3) w[w.indexOf(Math.max(...w))]--;
+  const rule = (l, m, r) => ({ text: l + w.map((x) => '─'.repeat(x + 2)).join(m) + r, dim: true });
+  const out = [rule('┌', '┬', '┐')];
+  rows.forEach((r, ri) => {
+    const cells = w.map((x, j) => wrapText(r[j] || '', x));
+    const head = hasHeader && ri === 0;
+    for (let k = 0; k < Math.max(...cells.map((c) => c.length)); k++) {
+      out.push({ text: `│${cells.map((c, j) => ` ${(c[k] || '').padEnd(w[j])} `).join('│')}│`, bold: head });
+    }
+    if (head) out.push(rule('├', '┼', '┤'));
+  });
+  out.push(rule('└', '┴', '┘'));
+  return out;
+}
+
+// Markdown for the terminal: tables, headings, bullets and numbered lists with hanging indents, code blocks, rules.
+export function markdownLines(text, width) {
+  const out = [];
+  const lines = text.split('\n');
+  let code = false;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    if (/^\s*```/.test(raw)) { code = !code; continue; }
+    if (code) { for (const l of wrapText(raw, Math.max(10, width - 2))) out.push({ text: `  ${l}`, color: 'gray' }); continue; }
+    if (ROW.test(raw)) {
+      const block = [];
+      while (i < lines.length && ROW.test(lines[i])) block.push(lines[i++]);
+      i--;
+      out.push(...tableLines(block, width));
+      continue;
+    }
+    const head = /^#{1,6}\s+(.*)/.exec(raw);
+    if (head) { for (const l of wrapText(inline(head[1]), width)) out.push({ text: l, bold: true }); continue; }
+    if (/^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(raw)) { out.push({ text: '─'.repeat(Math.min(width, 40)), dim: true }); continue; }
+    const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)/.exec(raw);
+    if (item) {
+      const lead = item[1] + (/\d/.test(item[2]) ? `${item[2]} ` : '• ');
+      wrapText(inline(item[3]), Math.max(10, width - lead.length)).forEach((l, j) => out.push({ text: (j ? ' '.repeat(lead.length) : lead) + l }));
+      continue;
+    }
+    for (const l of wrapText(inline(raw), width)) out.push({ text: l });
+  }
+  return out;
+}
+
+// Sets the system clipboard. Falls back to OSC 52, which asks the terminal to set it.
+export function copyText(text) {
+  const [cmd, args, input] = process.platform === 'win32' ? ['clip.exe', [], Buffer.from(text, 'utf16le')]
+    : process.platform === 'darwin' ? ['pbcopy', [], text] : ['xclip', ['-selection', 'clipboard'], text];
+  const r = spawnSync(cmd, args, { input });
+  if (!r.error && r.status === 0) return;
+  process.stdout.write(`\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`);
+}
+
 // Transcript entries -> screen lines cut to the panel width, so the line count is exact.
 export function chatLines(entries, width) {
   const out = [];
@@ -190,10 +256,13 @@ export function chatLines(entries, width) {
       out.push({ text: '' });
       wrap(`❯ ${e.text}`, { bold: true });
     } else if (e.kind === 'turn') wrap(e.text, { color: AGENT_COLOR[e.agent], dim: true });
-    else if (e.kind === 'text' && step.has(i)) wrap(e.text.replace(/^\n+|\n+$/g, ''), { dim: true }, '  ');
     else if (e.kind === 'text') {
-      if (prev?.kind === 'tool') out.push({ text: '' });
-      wrap(e.text.replace(/^\n+|\n+$/g, ''), {});
+      const isStep = step.has(i);
+      if (!isStep && prev?.kind === 'tool') out.push({ text: '' });
+      const indent = isStep ? '  ' : '';
+      for (const l of markdownLines(e.text.replace(/^\n+|\n+$/g, ''), Math.max(10, width - indent.length))) {
+        out.push({ ...l, ...(isStep ? { dim: true } : {}), text: indent + l.text });
+      }
     } else if (e.kind === 'tool') wrap(`⏺ ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { color: 'cyan', dim: true }, '  ');
     else if (e.kind === 'error') wrap(e.text, { color: 'red' });
     else wrap(e.text, { color: 'yellow' });
@@ -503,6 +572,14 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     if (key.return) {
       // \ then Enter: a newline, as in Claude Code.
       if (ed.text[ed.cur - 1] === '\\') return setEd({ text: `${ed.text.slice(0, ed.cur - 1)}\n${ed.text.slice(ed.cur)}`, cur: ed.cur });
+      // /copy: the agent's last reply to the clipboard, as the markdown it wrote.
+      if (prompt.trim() === '/copy') {
+        const reply = [...c.entries].reverse().find((e) => e.kind === 'text');
+        if (reply) copyText(reply.text.trim());
+        c.entries.push({ kind: 'notice', text: reply ? `copied the last reply (${reply.text.trim().length} characters)` : 'nothing to copy yet' });
+        clearPrompt();
+        return rerender();
+      }
       // /resume [words]: go home and list every matching chat and session, from all agents, accounts and machines.
       const m = /^\/resume(?:\s+(.*))?$/.exec(prompt.trim());
       if (m && !c.turn) {
@@ -594,7 +671,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       h(Text, { dimColor: true, wrap: 'truncate' }, off ? `↑ ${off} lines up · PgDn or the wheel to go back down` : nextLine()),
       h(Text, { dimColor: true, wrap: 'truncate' },
         focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
-          : `Enter send · Shift+Enter or \\ Enter new line · Tab pickers · wheel/PgUp scroll · /resume · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
+          : `Enter send · Alt+Enter new line · Shift+drag select · /copy last reply · wheel scroll · Tab pickers · /resume · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
   }
 
   const usageRows = AGENTS.reduce((n, a) => n + listAccounts(a, cfg).length, 0);
