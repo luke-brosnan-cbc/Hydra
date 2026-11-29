@@ -438,3 +438,47 @@ test('a retry after partial work names what already ran; a short chat writes no 
   assert.equal(notes, 0);
   ui.unmount();
 });
+
+test('chat text wraps by words; the prompt edits at the cursor and takes new lines', async () => {
+  const { wrapText, editPrompt, isNewline } = await import('../src/ui.js');
+  assert.deepEqual(wrapText('the claude agent', 10), ['the claude', 'agent']);
+  assert.deepEqual(wrapText('abcdefghijkl', 5), ['abcde', 'fghij', 'kl'], 'a word longer than a line is cut');
+  const k = (o = {}) => ({ return: false, ctrl: false, meta: false, ...o });
+  let s = { text: 'helo', cur: 4 };
+  s = editPrompt(s, '', k({ leftArrow: true }));
+  s = editPrompt(s, 'l', k());
+  assert.deepEqual(s, { text: 'hello', cur: 4 });
+  s = editPrompt(s, '', k({ delete: true }));
+  assert.deepEqual(s, { text: 'helo', cur: 3 });
+  for (const nl of ['\r', '\n', '[27;2;13~', '[13;2u']) assert.ok(isNewline(nl, k()), JSON.stringify(nl));
+  assert.ok(!isNewline('\r', k({ return: true })), 'plain Enter sends');
+  assert.deepEqual(editPrompt({ text: 'ab', cur: 1 }, '\n', k()), { text: 'a\nb', cur: 2 });
+});
+
+test('the chat fits the screen, shows a spinner while working, and the wheel scrolls it', async () => {
+  const { EventEmitter } = await import('node:events');
+  let turn;
+  const run = () => (turn = Object.assign(new EventEmitter(), { stop() {} }));
+  const ui = render(React.createElement(Home, { cfg: loadConfig(mkTmp()), cwd: process.cwd(), sessions: [], run, noteWriter: async () => null }));
+  {
+    const tick = () => new Promise((r) => setTimeout(r, 60));
+    await tick();
+    for (const ch of 'hi') ui.stdin.write(ch);
+    await tick();
+    ui.stdin.write('\r');
+    await tick();
+    assert.match(ui.lastFrame(), /is working · \ds/);
+    turn.emit('event', { text: Array.from({ length: 80 }, (_, i) => `line ${i}`).join('\n') });
+    turn.emit('event', { done: true });
+    await tick();
+    const frame = ui.lastFrame();
+    assert.ok(frame.split('\n').length < 30, `frame is ${frame.split('\n').length} rows`);
+    assert.match(frame, /line 79/);
+    assert.doesNotMatch(frame, /is working/);
+    ui.stdin.write('\x1b[<64;10;10M'); // wheel up
+    await tick();
+    assert.doesNotMatch(ui.lastFrame(), /line 79/);
+    assert.match(ui.lastFrame(), /3 lines up/);
+  }
+  ui.unmount();
+});
