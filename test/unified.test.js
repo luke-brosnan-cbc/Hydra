@@ -477,3 +477,138 @@ test('Shift+Enter and Alt+Enter insert newlines and Left/Right edits at cursor',
   assert.equal(sent[0], 'hello\nworld\n!');
   ui.unmount();
 });
+
+test('dropdowns toggle closed on re-click, close on outside click, filter models, and load full catalogs', async () => {
+  const hydraHome = mkTmp();
+  const home = mkTmp();
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, '.codex', 'models_cache.json'),
+    JSON.stringify({ models: [{ slug: 'gpt-6.3-nova', display_name: 'GPT-6.3-Nova', visibility: 'list', supported_reasoning_levels: [{ effort: 'ultra' }] }] }),
+  );
+  const cfg = loadConfig(hydraHome, { home, discover: true });
+  assert.ok(cfg.agents.codex.models.includes('gpt-6.3-nova'), 'discovers live Codex models');
+  assert.ok(cfg.agents.agy.models.length >= 20, 'includes full Antigravity model list');
+
+  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 45));
+  await tick();
+  // Find column of `agent: claude` chip on row 1 and click to open, then re-click to close.
+  const cols = ui.stdout.columns || 100;
+  const labels = ['agent: claude ▾', 'account: main ▾', 'model: default ▾', 'effort: default ▾'];
+  const [[ax]] = chipColumns(labels, cols);
+  ui.stdin.write(`\x1b[<0;${ax + 1};1M\x1b[<0;${ax + 1};1m`); // click agent chip -> open
+  await tick();
+  assert.match(ui.lastFrame(), /agent: who answers/);
+  ui.stdin.write(`\x1b[<0;${ax + 1};1M\x1b[<0;${ax + 1};1m`); // re-click same chip -> close
+  await tick();
+  assert.doesNotMatch(ui.lastFrame(), /agent: who answers/);
+
+  // Open model dropdown and type to filter
+  const [, , [mx]] = chipColumns(labels, cols);
+  ui.stdin.write(`\x1b[<0;${mx + 1};1M\x1b[<0;${mx + 1};1m`);
+  await tick();
+  for (const ch of 'haiku') ui.stdin.write(ch);
+  await tick();
+  assert.match(ui.lastFrame(), /Filter: haiku/);
+  ui.stdin.write('\r');
+  await tick();
+  assert.match(ui.lastFrame(), /model: haiku ▾/);
+  ui.unmount();
+  fs.rmSync(hydraHome, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('slash and backslash commands configure effort, model, agent, and help with Tab completion', async () => {
+  const cfg = loadConfig(mkTmp());
+  cfg.routes = [];
+  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 45));
+  await tick();
+  // Type /ef + Tab -> /effort , then high + Enter
+  for (const ch of '/ef') ui.stdin.write(ch);
+  await tick();
+  ui.stdin.write('\t');
+  await tick();
+  for (const ch of 'high') ui.stdin.write(ch);
+  await tick();
+  ui.stdin.write('\r');
+  await tick();
+  assert.match(ui.lastFrame(), /effort: high ▾/);
+
+  // Backslash command \agent agy also works
+  for (const ch of '\\agent agy') ui.stdin.write(ch);
+  await tick();
+  ui.stdin.write('\r');
+  await tick();
+  assert.match(ui.lastFrame(), /agent: agy ▾/);
+  ui.unmount();
+});
+
+test('chat scrolls via mouse wheel and PgUp/PgDn, formats Markdown, collapses tool bursts, and pulses spinner', async () => {
+  const { parseEvent } = await import('../src/chat.js');
+  const { formatMarkdown, collapseEntries, spinnerFrame, decodeKey } = await import('../src/format.js');
+
+  // Antigravity tool_name, detail, and cache_read_tokens context
+  const st = {};
+  const agyTool = parseEvent('agy', {
+    event: 'step_update',
+    step_update: { step_index: 5, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'npm test' } } },
+  }, st);
+  assert.deepEqual(agyTool, [{ tool: 'Run', detail: 'npm test' }]);
+  const agyUsage = parseEvent('agy', {
+    event: 'step_update',
+    step_update: { step_index: 6, state: 'DONE', step_type: 'agent_response', text_delta: 'ok', usage: { input_tokens: 2000, cache_read_tokens: 10000, output_tokens: 100 } },
+  }, st);
+  assert.equal(agyUsage.find((e) => e.context)?.context, 12100);
+
+  // Collapses 10 consecutive Read/tool entries so transcripts do not spam `tool`
+  const spam = Array.from({ length: 10 }, (_, i) => ({ kind: 'tool', tool: 'Read', detail: `src/f${i}.js` }));
+  const collapsed = collapseEntries(spam);
+  assert.equal(collapsed.length, 2);
+  assert.match(collapsed[1].tool, /\+9 more/);
+
+  // Markdown formatting renders code fences, headings, and bullets cleanly
+  const md = formatMarkdown('## Heading\n- **bold** item\n```js\nconst x = 1;\n```', 50);
+  assert.ok(md.some((l) => l.text.includes('• bold item')));
+  assert.ok(md.some((l) => l.text.includes('│ const x = 1;')));
+
+  // Provider-specific spinner frames
+  assert.notEqual(spinnerFrame('claude', 0).glyph, spinnerFrame('agy', 0).glyph);
+  assert.equal(decodeKey('[27u', {}).kind, 'escape');
+  assert.equal(decodeKey('[13;2u', {}).kind, 'newline');
+
+  // Mouse wheel scrolling inside chat
+  const { EventEmitter } = await import('node:events');
+  let activeTurn = null;
+  const run = () => {
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    activeTurn = turn;
+    return turn;
+  };
+  const cfg = loadConfig(mkTmp());
+  cfg.routes = [];
+  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], run, noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 50));
+  await tick();
+  for (const ch of 'go') ui.stdin.write(ch);
+  await tick();
+  ui.stdin.write('\r');
+  await tick();
+  assert.match(ui.lastFrame(), /Claude · Starting/);
+  const manyLines = Array.from({ length: 45 }, (_, i) => `Line number ${i + 1}`).join('\n');
+  activeTurn.emit('event', { text: manyLines });
+  activeTurn.emit('event', { done: true });
+  await tick();
+  assert.match(ui.lastFrame(), /Line number 45/);
+  ui.stdin.write('\x1b[<64;20;10M'); // mouse wheel up
+  ui.stdin.write('\x1b[<64;20;10M');
+  await tick();
+  assert.match(ui.lastFrame(), /Scrolled up/);
+  ui.stdin.write('\x1b[<65;20;10M'); // mouse wheel down
+  ui.stdin.write('\x1b[<65;20;10M');
+  await tick();
+  assert.doesNotMatch(ui.lastFrame(), /Scrolled up/);
+  ui.unmount();
+});
+

@@ -13,6 +13,8 @@ import { recordClaudeUsage, readUsage, loadOf, pickAccount } from './usage.js';
 // Tool approvals cannot be asked in this mode, so each agent runs in its automatic mode.
 // shortcut: approval modes are fixed below; add a config key if someone needs a stricter one.
 
+const quoteCmd = (a) => (/[\s"&|<>^]/.test(a) ? `"${String(a).replace(/"/g, '\\"')}"` : String(a));
+
 // Headless command line for one turn. claude and agy are .exe files, so the prompt goes in as an argument
 // with no shell. codex is a .cmd shim that needs a shell, so its prompt goes in on stdin.
 export function turnCommand(target, { prompt, resume = null, cfg = loadConfig(), hydraHome = getHydraHome(), signalFile }) {
@@ -33,7 +35,7 @@ export function turnCommand(target, { prompt, resume = null, cfg = loadConfig(),
     return { cmd: 'codex', args, env, stdin: prompt, shell: process.platform === 'win32' };
   }
   if (agent === 'agy') {
-    const args = ['--output-format', 'stream-json', '--mode', 'auto'];
+    const args = ['--output-format', 'stream-json', '--dangerously-skip-permissions'];
     if (model) args.push('--model', model);
     if (effort) args.push('--effort', effort);
     if (resume) args.push('--conversation', resume);
@@ -43,21 +45,75 @@ export function turnCommand(target, { prompt, resume = null, cfg = loadConfig(),
 }
 
 const short = (s, n = 90) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+const AGY_TOOL_NAMES = {
+  run_command: 'Run',
+  read_file: 'Read',
+  view_file: 'Read',
+  edit_file: 'Edit',
+  replace_file_content: 'Edit',
+  multi_replace_file_content: 'Edit',
+  sed_file: 'Edit',
+  write_file: 'Write',
+  write_to_file: 'Write',
+  grep_search: 'Grep',
+  find_by_name: 'Find',
+  list_dir: 'LS',
+  search_web: 'Web',
+  read_url_content: 'Web',
+  invoke_subagent: 'Subagent',
+  manage_subagents: 'Subagent',
+  manage_task: 'Task',
+  command_status: 'Task',
+  update_steps: 'Plan',
+};
+
 function toolDetail(input = {}) {
-  const v = input.command ?? input.file_path ?? input.path ?? input.pattern ?? input.url ?? input.query ?? input.description ?? '';
-  return short(String(v).replace(/\s+/g, ' '));
+  const v =
+    input.command ??
+    input.CommandLine ??
+    input.file_path ??
+    input.Path ??
+    input.TargetFile ??
+    input.DirectoryPath ??
+    input.SearchPath ??
+    input.path ??
+    input.pattern ??
+    input.Pattern ??
+    input.Query ??
+    input.query ??
+    input.url ??
+    input.Url ??
+    input.toolSummary ??
+    input.Role ??
+    input.description ??
+    input.Description ??
+    '';
+  return short(String(v).replace(/\s+/g, ' ').trim());
 }
 
-// One JSON line from an agent -> Hydra events: { session }, { text }, { tool, detail }, { error }, { usage }, { context }, { done }.
+// One JSON line from an agent -> Hydra events: { session }, { text }, { tool, detail }, { status }, { error }, { usage }, { context, tokens }, { done }.
 // `state` carries what a parser must remember between lines (agy reports a step more than once).
 export function parseEvent(agent, o, state = {}) {
   if (agent === 'claude') {
     if (o.type === 'system' && o.subtype === 'init') return [{ session: o.session_id }];
-    if (o.type === 'stream_event' && o.event?.delta?.type === 'text_delta') return [{ text: o.event.delta.text }];
+    if (o.type === 'stream_event') {
+      const ev = o.event;
+      if (ev?.delta?.type === 'text_delta') return [{ text: ev.delta.text }];
+      if (ev?.delta?.type === 'thinking_delta') return [{ status: 'Thinking…' }];
+      if (ev?.type === 'content_block_start' && ev.content_block?.type === 'thinking') return [{ status: 'Thinking…' }];
+      if (ev?.type === 'content_block_start' && ev.content_block?.type === 'tool_use') return [{ status: `Running ${ev.content_block.name}…` }];
+      return [];
+    }
     if (o.type === 'assistant') {
       const out = (o.message?.content || []).filter((p) => p.type === 'tool_use').map((p) => ({ tool: p.name, detail: toolDetail(p.input) }));
       const u = o.message?.usage;
-      if (u && !o.parent_tool_use_id) out.push({ context: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.output_tokens || 0) });
+      if (u && !o.parent_tool_use_id) {
+        const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+        const cached = u.cache_read_input_tokens || 0;
+        const output = u.output_tokens || 0;
+        out.push({ context: input + cached + output, tokens: { input, cached, output } });
+      }
       return out;
     }
     if (o.type === 'rate_limit_event') return [{ usage: o.rate_limit_info }];
@@ -70,10 +126,14 @@ export function parseEvent(agent, o, state = {}) {
   }
   if (agent === 'codex') {
     if (o.type === 'thread.started') return [{ session: o.thread_id }];
+    if (o.type === 'turn.started') return [{ status: 'Thinking…' }];
     const it = o.item;
+    if (o.type === 'item.started' && it?.type === 'reasoning') return [{ status: 'Thinking…' }];
     if (o.type === 'item.completed' && it?.type === 'agent_message') return [{ text: `${it.text}\n` }];
     if (o.type === 'item.started' && it?.type === 'command_execution') return [{ tool: 'shell', detail: short(String(it.command || '')) }];
     if (o.type === 'item.completed' && it?.type === 'file_change') return [{ tool: 'edit', detail: short((it.changes || []).map((c) => c.path).join(', ')) }];
+    if (o.type === 'item.started' && it?.type === 'mcp_tool_call') return [{ tool: `MCP:${it.tool || 'call'}`, detail: toolDetail(it.arguments || {}) }];
+    if (o.type === 'item.started' && it?.type === 'web_search') return [{ tool: 'Web', detail: short(String(it.query || '')) }];
     if (o.type === 'turn.failed') return [{ error: o.error?.message || 'turn failed' }, { done: true }];
     if (o.type === 'turn.completed') return [{ done: true }];
     return [];
@@ -83,14 +143,23 @@ export function parseEvent(agent, o, state = {}) {
     const s = o.step_update;
     if (s) {
       if (s.step_type === 'agent_response') {
-        const out = s.text_delta ? [{ text: s.text_delta }] : [];
-        if (s.usage?.input_tokens) out.push({ context: s.usage.input_tokens + (s.usage.output_tokens || 0) });
+        const out = s.text_delta ? [{ text: s.text_delta }] : s.state === 'ACTIVE' ? [{ status: 'Thinking…' }] : [];
+        const u = s.usage;
+        if (u && (u.input_tokens || u.cache_read_tokens)) {
+          const input = u.input_tokens || 0;
+          const cached = u.cache_read_tokens || 0;
+          const output = u.output_tokens || 0;
+          out.push({ context: input + cached + output, tokens: { input, cached, output, thinking: u.thinking_tokens || 0 } });
+        }
         return out;
       }
       state.seen ??= new Set();
       if (!['user_input', 'system_message'].includes(s.step_type) && !state.seen.has(s.step_index)) {
         state.seen.add(s.step_index);
-        return [{ tool: s.step_type, detail: '' }];
+        const rawName = s.tool_name || s.tool_info?.name || s.step_type;
+        const name = AGY_TOOL_NAMES[rawName] || rawName;
+        const detail = toolDetail(s.tool_info?.parameters || s.input || {});
+        return [{ tool: name, detail }];
       }
       return [];
     }
@@ -106,8 +175,8 @@ export function parseEvent(agent, o, state = {}) {
 // Runs one turn. Emits 'event' (parsed events, as above) and 'exit'. Call stop() to end it early.
 export function runTurn(target, { prompt, resume, cwd, cfg = loadConfig(), hydraHome = getHydraHome(), signalFile }) {
   const { cmd, args, env, stdin, shell } = turnCommand(target, { prompt, resume, cfg, hydraHome, signalFile });
-  // With a shell, Node wants one command string. The shell args here are flags, ids and model names only.
-  const child = spawn(shell ? [cmd, ...args].join(' ') : cmd, shell ? [] : args, { cwd, env, shell, stdio: [stdin == null ? 'ignore' : 'pipe', 'pipe', 'pipe'], windowsHide: true });
+  const command = shell ? [cmd, ...args.map(quoteCmd)].join(' ') : cmd;
+  const child = spawn(command, shell ? [] : args, { cwd, env, shell, stdio: [stdin == null ? 'ignore' : 'pipe', 'pipe', 'pipe'], windowsHide: true });
   const turn = new EventEmitter();
   const state = {};
   let done = false;
@@ -153,17 +222,46 @@ function recordUsage(account, info, hydraHome) {
   recordClaudeUsage(account, { five_hour: pick('five_hour'), seven_day: pick('seven_day') }, { hydraHome });
 }
 
-// Transcript entries as plain text for another model. Tool calls stay as one short line each.
+// Transcript entries as plain text for another model. Collapses repeated consecutive tool calls to save tokens.
 export function transcriptText(entries) {
-  return entries
-    .map((e) => (e.kind === 'user' ? `User: ${e.text.trim()}` : e.kind === 'text' ? `Assistant: ${e.text.trim()}` : e.kind === 'tool' ? `(tool: ${e.tool}${e.detail ? ` ${e.detail}` : ''})` : ''))
-    .filter(Boolean)
-    .join('\n\n');
+  const blocks = [];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.kind === 'user') blocks.push(`User: ${e.text.trim().slice(-8000)}`);
+    else if (e.kind === 'text') blocks.push(`Assistant: ${e.text.trim().slice(-12000)}`);
+    else if (e.kind === 'tool') {
+      const line = `${e.tool}${e.detail ? ` ${e.detail}` : ''}`;
+      let count = 1;
+      while (i + 1 < entries.length && entries[i + 1].kind === 'tool' && `${entries[i + 1].tool}${entries[i + 1].detail ? ` ${entries[i + 1].detail}` : ''}` === line) {
+        count++;
+        i++;
+      }
+      blocks.push(count > 1 ? `(tool: ${line} ×${count})` : `(tool: ${line})`);
+    }
+  }
+  return blocks.filter(Boolean).join('\n\n');
+}
+
+// Deterministic fallback note when no LLM note-writer is available or accounts are at limit.
+export function extractiveNote(entries, prevNote = '') {
+  const users = entries.filter((e) => e.kind === 'user').map((e) => e.text.trim());
+  const tools = entries.filter((e) => e.kind === 'tool');
+  const files = [...new Set(tools.filter((t) => /Edit|Write|edit/i.test(t.tool) && t.detail).map((t) => t.detail))].slice(-12);
+  const cmds = [...new Set(tools.filter((t) => /Bash|Run|shell/i.test(t.tool) && t.detail).map((t) => t.detail))].slice(-8);
+  const errs = entries.filter((e) => e.kind === 'error').map((e) => e.text.trim()).slice(-3);
+  const replies = entries.filter((e) => e.kind === 'text').map((e) => e.text.trim());
+  if (!users.length && !replies.length) return prevNote || null;
+  return [
+    `## Objective\n${(users[0] || prevNote || '').slice(0, 400)}`,
+    files.length ? `## Files\n${files.map((f) => `- ${f}`).join('\n')}` : '',
+    cmds.length ? `## Done\n${cmds.map((c) => `- Ran: ${c}`).join('\n')}` : '',
+    errs.length ? `## Open problems\n${errs.map((x) => `- ${x}`).join('\n')}` : '',
+    replies.length ? `## Next step\nLatest state: ${replies[replies.length - 1].slice(0, 350).replace(/\s+/g, ' ')}` : '',
+  ].filter(Boolean).join('\n\n');
 }
 
 // The rolling handover note. After each reply, a cheap model folds the new messages into the note, so a
-// switch never waits and never sends the whole chat. It runs with no tools, no saved session and no hooks.
-// shortcut: always Claude Haiku on the Claude account with most room; if that fails, the note just lags.
+// switch never waits and never sends the whole chat. Falls back to Codex or extractive summary if Claude fails.
 const NOTE_SYSTEM = `You keep a running handover note for a conversation between a user and an AI agent. A different agent with no other context will use it to take over at any moment.
 Output only the updated note, in Markdown, under 350 words, with these headings: Objective, Decisions, Done, Files, Open problems, Next step.
 Keep exact names, paths, numbers, commands and the user's stated preferences. Remove what is out of date. Do not invent anything.`;
@@ -176,23 +274,50 @@ export function updateNote({ note = '', entries, cfg = loadConfig(), account = p
     let out = '';
     const child = spawn('claude', args, { cwd, env: { ...process.env, ...accountEnv('claude', account, cfg) }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
     child.stdout.on('data', (d) => (out += d));
-    child.on('error', () => resolve(null));
+    child.on('error', () => resolve(extractiveNote(entries, note)));
     child.on('close', () => {
       try {
         const j = JSON.parse(out);
-        resolve(!j.is_error && j.result?.trim() ? j.result.trim() : null);
-      } catch {
-        resolve(null);
-      }
+        if (!j.is_error && j.result?.trim()) return resolve(j.result.trim());
+      } catch {}
+      resolve(extractiveNote(entries, note));
     });
   });
 }
 
-function gitState(cwd) {
+export function gitState(cwd) {
   const git = (...a) => spawnSync('git', a, { cwd, encoding: 'utf8', windowsHide: true });
   const status = git('status', '--short', '--branch');
   if (status.status !== 0) return '';
-  return `${status.stdout.split('\n').slice(0, 30).join('\n').trim()}\n${git('log', '--oneline', '-3').stdout.trim()}`.trim();
+  const diff = git('diff', '--stat').stdout?.trim() || '';
+  return [status.stdout.split('\n').slice(0, 30).join('\n').trim(), diff && `Diff:\n${diff.split('\n').slice(-10).join('\n')}`, git('log', '--oneline', '-3').stdout.trim()]
+    .filter(Boolean)
+    .join('\n');
+}
+
+// Health check for `hydra doctor` and `/doctor`.
+export function doctorReport({ cfg = loadConfig(), home = os.homedir() } = {}) {
+  const lines = [];
+  const checkBin = (bin) => {
+    const r = spawnSync(process.platform === 'win32' ? 'where' : 'which', [bin], { encoding: 'utf8', windowsHide: true });
+    return r.status === 0 ? r.stdout.trim().split(/\r?\n/)[0] : null;
+  };
+  for (const a of AGENTS) {
+    const loc = checkBin(a);
+    const accts = listAccounts(a, cfg).join(', ');
+    lines.push(`${loc ? '✓' : '✗'} ${a.padEnd(7)} ${loc || 'not found on PATH'}  (accounts: ${accts} · ${cfg.agents[a].models.length} models)`);
+  }
+  try {
+    const settings = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8'));
+    const hasHook = JSON.stringify(settings.hooks || {}).includes('hydra');
+    const hasBar = JSON.stringify(settings.statusLine || {}).includes('hydra');
+    lines.push(`${hasHook && hasBar ? '✓' : '!'} Claude hooks: ${hasHook ? 'installed' : 'missing (run `hydra hooks`)'} · statusLine: ${hasBar ? 'installed' : 'missing'}`);
+  } catch {
+    lines.push('! Claude settings: ~/.claude/settings.json not found');
+  }
+  const hasSkill = fs.existsSync(path.join(home, '.agents', 'skills', 'hydra-switch', 'SKILL.md')) || fs.existsSync(path.join(home, '.claude', 'skills', 'hydra-switch', 'SKILL.md'));
+  lines.push(`${hasSkill ? '✓' : '!'} Hydra skills: ${hasSkill ? 'synced' : 'missing (run `hydra sync-skills`)'}`);
+  return lines.join('\n');
 }
 
 // What a new agent or a fresh session gets with the user's message: the handover note, the messages the note

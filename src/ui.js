@@ -1,14 +1,36 @@
 import os from 'node:os';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout } from 'ink';
-import { AGENTS, loadConfig, listAccounts, findBoundProfile } from './profiles.js';
-import { runTurn, handoffPrompt, transcriptText, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError } from './chat.js';
+import { AGENTS, loadConfig, listAccounts, findBoundProfile, modelLabel, refreshLiveModels } from './profiles.js';
+import { runTurn, handoffPrompt, transcriptText, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError, gitState, doctorReport } from './chat.js';
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
-import { pickAccount, readUsage, loadOf } from './usage.js';
+import { pickAccount, readUsage } from './usage.js';
 import { listSessions } from './adapters.js';
 import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
+import {
+  AGENT_COLOR,
+  spinnerFrame,
+  isNewlineKey,
+  decodeKey,
+  wordBoundaryLeft,
+  wordBoundaryRight,
+  lineHome,
+  lineEnd,
+  wrapPrompt,
+  moveCursorVertical,
+  formatMarkdown,
+  collapseEntries,
+  copyToClipboard,
+  extractCopyText,
+  SLASH_COMMANDS,
+  parseSlashCommand,
+  matchSlashSuggestions,
+  completeAtFile,
+} from './format.js';
+
+export { isNewlineKey };
 
 const h = React.createElement;
 
@@ -18,35 +40,26 @@ const LOGO = [
   '▀ ▀  ▀  ▀▀  ▀ ▀ ▀ ▀',
 ];
 const GRADIENT = ['#2dd4bf', '#22d3ee', '#38bdf8', '#818cf8', '#a78bfa', '#818cf8', '#38bdf8', '#22d3ee'];
-const AGENT_COLOR = { claude: '#d97757', codex: '#10a37f', agy: '#4285f4' };
 const CHIPS = ['agent', 'account', 'model', 'effort'];
-// The rolling note starts once the chat passes this many characters. Below it, a switch sends the chat whole.
-const NOTE_FROM = 20000;
+// Rolling note starts earlier (12k chars) to keep cross-agent handoff tokens small.
+const NOTE_FROM = 12000;
+const MENU_MAX = 10;
+const MAX_PROMPT_ROWS = 7;
 
-// SGR mouse report: ESC [ < button ; x ; y M (press) or m (release). Ink may strip the ESC.
+// SGR mouse report: ESC [ < button ; x ; y M (press/motion) or m (release). Ink may strip the ESC.
 const MOUSE_RE = /\x1b?\[<(\d+);(\d+);(\d+)([mM])/g;
 export function parseMouse(input) {
   return [...input.matchAll(MOUSE_RE)].map((m) => ({ button: Number(m[1]), x: Number(m[2]), y: Number(m[3]), press: m[4] === 'M' }));
 }
 
-// Shift+Enter, Alt+Enter, or Ctrl+J inserts a newline instead of submitting.
-export function isNewlineKey(input, key) {
-  if (input === '\n') return true;
-  if (key.return && (key.shift || key.meta)) return true;
-  if (input === '\r' && !key.return) return true; // Alt+Enter (\x1b\r) after Ink strips ESC
-  return /^\[(?:13;[23](?:;13)?u|27;[23];13~)$/.test(input);
-}
-
-// What each picker sets, shown above its menu and in the footer while it has focus.
 export const CHIP_HELP = {
   agent: 'agent: who answers (claude, codex or agy)',
   account: 'account: which login. auto = most usage left',
-  model: "model: default = the agent's own default",
-  effort: 'effort: higher = slower, more tokens',
+  model: "model: type to filter · default = agent's own default",
+  effort: 'effort: higher = deeper reasoning, more tokens',
 };
-// "default" is the agent's normal login, so call it "main" on screen.
 const show = (field, value) => (field === 'account' && value === 'default' ? 'main' : value ?? 'default');
-export const chipLabel = (field, value) => `${field}: ${show(field, value)} ▾`;
+export const chipLabel = (field, value, open = false) => `${field}: ${show(field, value)} ${open ? '▴' : '▾'}`;
 
 // 1-based columns of each chip on the header row. Chips sit right-aligned, one space apart, before 1 column of padding.
 export function chipColumns(labels, columns) {
@@ -60,13 +73,13 @@ export function chipColumns(labels, columns) {
   });
 }
 
-// Small wordmark for short or narrow terminals.
 function Logo() {
   const [t, setT] = useState(0);
   useEffect(() => {
-    const id = setInterval(() => setT((v) => (v < 24 ? v + 1 : v)), 60);
+    if (t >= 20) return undefined;
+    const id = setInterval(() => setT((v) => v + 1), 65);
     return () => clearInterval(id);
-  }, []);
+  }, [t >= 20]);
   return h(Box, { flexDirection: 'column' },
     LOGO.map((line, row) =>
       h(Text, { key: row }, [...line].map((ch, col) =>
@@ -76,24 +89,23 @@ function Logo() {
 const THEME = { claude: '#d97757', codex: '#e5e7eb', agy: '#4285f4' };
 const EMBLEM_W = EMBLEM.none[0].length;
 const SMALL_W = EMBLEM_SMALL.none[0].length;
-const PANEL_MIN = 56; // narrowest useful panel beside the emblem
+const PANEL_MIN = 56;
 
-// The hydra emblem rises row by row on opening, then stays. With no agent chosen it shimmers in the Hydra
-// gradient. With an agent chosen (route or manual pick) it takes that agent's colour and chest logo.
+// Rises row by row on opening, then settles so background timers never jitter typing or selection.
 export function Hydra({ active, small = false }) {
   const set = small ? EMBLEM_SMALL : EMBLEM;
   const art = set[active] || set.none;
+  const settleAt = art.length + (active ? 0 : 12);
   const [t, setT] = useState(0);
   useEffect(() => {
-    if (active && t >= art.length) return undefined;
-    const id = setInterval(() => setT((v) => v + 1), 90);
+    if (t >= settleAt) return undefined;
+    const id = setInterval(() => setT((v) => v + 1), 85);
     return () => clearInterval(id);
-  }, [active, t >= art.length]);
+  }, [settleAt, t >= settleAt]);
   const rise = Math.min(t, art.length);
   const lines = art.map((line, y) => {
     if (y < art.length - rise) return h(Text, { key: y }, ' ');
     if (active) return h(Text, { key: y, color: THEME[active] }, line);
-    // Diagonal bands of the gradient, moving over time. One Text per band.
     const runs = [];
     [...line].forEach((ch, x) => {
       const color = GRADIENT[Math.floor((x + y * 2 + t) / 4) % GRADIENT.length];
@@ -122,7 +134,7 @@ function UsagePanel({ cfg }) {
       const now = Date.now() / 1000;
       rows.push(h(Box, { key: `${agent}-${account}` },
         h(Text, { color: AGENT_COLOR[agent] }, agent.padEnd(7)),
-        h(Text, null, account.padEnd(12)),
+        h(Text, null, (account === 'default' ? 'main' : account).padEnd(12)),
         u?.windows?.length
           ? u.windows.map((w) => {
               const pct = w.resetsAt && w.resetsAt < now ? 0 : Math.round(w.usedPct);
@@ -134,121 +146,237 @@ function UsagePanel({ cfg }) {
   return h(Box, { flexDirection: 'column' }, rows);
 }
 
-// Transcript entries -> screen lines cut to the panel width, so the line count is exact.
-export function chatLines(entries, width) {
+// Transcript entries -> formatted screen lines cut to `width` so line count and scrolling are exact.
+export function chatLines(entries, width, { verboseTools = false } = {}) {
   const out = [];
-  const wrap = (text, style, indent = '') => {
-    const w = Math.max(10, width - indent.length);
-    for (const raw of text.split('\n')) {
+  const w = Math.max(4, width);
+  const wrapPlain = (text, style = {}, indent = '', contIndent = indent) => {
+    const clean = String(text ?? '').replace(/\r\n?/g, '\n').replace(/\t/g, '  ');
+    for (const raw of clean.split('\n')) {
       let s = raw;
+      let first = true;
       do {
-        let cut = w;
-        if (s.length > w) {
-          const sp = s.lastIndexOf(' ', w);
+        const pfx = first ? indent : contIndent;
+        const avail = Math.max(1, w - pfx.length);
+        let cut = Math.min(avail, s.length);
+        if (s.length > avail) {
+          const sp = s.lastIndexOf(' ', avail);
           if (sp > 0) cut = sp;
         }
-        out.push({ text: indent + s.slice(0, cut), ...style });
-        s = cut < w && s[cut] === ' ' ? s.slice(cut + 1) : s.slice(cut);
+        const chunk = pfx + s.slice(0, cut);
+        out.push({ text: chunk, runs: [{ text: chunk, ...style }], ...style });
+        s = cut < s.length && s[cut] === ' ' ? s.slice(cut + 1) : s.slice(cut);
+        first = false;
       } while (s.length);
     }
   };
-  for (const e of entries) {
+
+  const compact = collapseEntries(entries, { verbose: verboseTools });
+  let prevKind = null;
+  for (const e of compact) {
     if (e.kind === 'user') {
-      out.push({ text: '' });
-      wrap(`❯ ${e.text}`, { bold: true });
-    } else if (e.kind === 'turn') wrap(e.text, { color: AGENT_COLOR[e.agent], dim: true });
-    else if (e.kind === 'text') wrap(e.text.replace(/^\n+|\n+$/g, ''), {});
-    else if (e.kind === 'tool') wrap(`⏺ ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { dim: true }, '  ');
-    else if (e.kind === 'error') wrap(e.text, { color: 'red' });
-    else wrap(e.text, { color: 'yellow' });
+      if (out.length) out.push({ text: '', runs: [{ text: '' }] });
+      wrapPlain(e.text, { bold: true, color: '#f8fafc' }, '❯ ', '  ');
+    } else if (e.kind === 'turn') {
+      wrapPlain(`── ${e.text}`, { color: AGENT_COLOR[e.agent], dim: true });
+    } else if (e.kind === 'text') {
+      if (prevKind === 'tool') out.push({ text: '', runs: [{ text: '' }] });
+      const mdLines = w < 10 ? [] : formatMarkdown(e.text, w, { accent: AGENT_COLOR[e.agent] || 'cyan' });
+      if (w < 10) wrapPlain(String(e.text || '').replace(/^\n+|\n+$/g, ''), {});
+      else out.push(...mdLines);
+    } else if (e.kind === 'tool') {
+      const icon = e.collapsed ? '⎿' : '⏺';
+      wrapPlain(`${icon} ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { dim: true }, '  ', '    ');
+    } else if (e.kind === 'error') {
+      wrapPlain(`✗ ${e.text}`, { color: 'red' });
+    } else {
+      wrapPlain(`• ${e.text}`, { color: 'yellow' }, '', '  ');
+    }
+    prevKind = e.kind;
   }
   return out;
+}
+
+function renderStyledLine(line, selSpan = null) {
+  if (selSpan) {
+    const [a, b] = selSpan;
+    const text = line.text || '';
+    const s = Math.max(0, Math.min(text.length, a));
+    const e = Math.max(s, Math.min(text.length, b));
+    if (e > s) {
+      return h(Text, { wrap: 'truncate' },
+        text.slice(0, s),
+        h(Text, { inverse: true }, text.slice(s, e)),
+        text.slice(e));
+    }
+  }
+  if (!line.runs?.length) return h(Text, { bold: line.bold, color: line.color, dimColor: line.dim, wrap: 'truncate' }, line.text || ' ');
+  if (line.runs.length === 1 && !line.runs[0].text) return h(Text, null, ' ');
+  return h(Text, { wrap: 'truncate' },
+    line.runs.map((r, idx) => h(Text, { key: idx, bold: r.bold, italic: r.italic, underline: r.underline, color: r.color, dimColor: r.dim }, r.text)));
 }
 
 const fromSession = (s) => s.messages.slice(-20).map((m) => ({ kind: m.role === 'user' ? 'user' : 'text', text: m.text, agent: s.provider }));
 
 function ago(ms) {
-  const m = Math.round((Date.now() - ms) / 60000);
+  const m = Math.max(0, Math.round((Date.now() - ms) / 60000));
   return m < 60 ? `${m}m` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
 }
 
-export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir() }) {
+function normSelection(sel) {
+  if (!sel) return null;
+  const { x1, y1, x2, y2 } = sel;
+  if (y1 < y2 || (y1 === y2 && x1 <= x2)) return { x1, y1, x2, y2 };
+  return { x1: x2, y1: y2, x2: x1, y2: y1 };
+}
+
+export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir() }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
+  const [cfg, setCfg] = useState(initialCfg);
   const [, setSize] = useState(0);
   useEffect(() => {
     if (!stdout?.on) return undefined;
-    // Ink keeps the old layout on resize, and the terminal rewraps the old frame. Wipe it and render at the new size.
     const onResize = () => { if (stdout.isTTY) stdout.write('\x1b[2J\x1b[3J\x1b[H'); setSize((n) => n + 1); };
     stdout.on('resize', onResize);
     return () => stdout.off('resize', onResize);
   }, [stdout]);
+
+  // Refresh live Antigravity model list asynchronously when running in a real terminal.
+  useEffect(() => {
+    if (!stdout?.isTTY) return undefined;
+    let alive = true;
+    refreshLiveModels().then((agy) => {
+      if (alive && agy.length) setCfg(loadConfig());
+    });
+    return () => { alive = false; };
+  }, []);
+
   const columns = stdout?.columns || 100;
-  // The full hydra needs room. Short or narrow terminals get the small wordmark.
-  // The emblem sits left of the panel when there is room. Otherwise the small wordmark goes on top.
-  // Large emblem in a wide terminal, small one in a narrower one (an editor panel), wordmark below that.
+  const rows = stdout?.rows || 30;
   const emblemW = columns >= EMBLEM_W + 2 + PANEL_MIN + 8 ? EMBLEM_W : columns >= SMALL_W + 2 + PANEL_MIN ? SMALL_W : 0;
   const big = emblemW > 0;
-  const menuTop = (big ? 3 : LOGO.length) + 3; // first menu item row, below the menu's top border and help line
+  const panelX = 2 + (big ? emblemW + 2 : 0); // 1-based starting column of the right-hand panel
+  const panelW = Math.max(24, columns - 2 - (big ? emblemW + 2 : 0));
+
   const [{ text: prompt, pos: cursor }, setInput] = useState({ text: '', pos: 0 });
   const setPrompt = (v) => setInput({ text: v, pos: v.length });
   const [override, setOverride] = useState({});
   const [focus, setFocus] = useState('prompt'); // prompt | chips | menu | sessions
   const [chip, setChip] = useState(0);
   const [menuIdx, setMenuIdx] = useState(0);
+  const [menuFilter, setMenuFilter] = useState('');
   const [sel, setSel] = useState(0);
-  // /resume [words]: null shows the few newest sessions. A string lists every chat and session that matches it.
   const [find, setFind] = useState(null);
-  // Chat: null on the home screen. Otherwise the conversation, kept in a ref because agent events arrive async.
   const [chatOn, setChatOn] = useState(false);
+  const [verboseTools, setVerboseTools] = useState(false);
+  const [mouseOn, setMouseOn] = useState(true);
+  const [toast, setToast] = useState('');
+  const [selection, setSelection] = useState(null);
   const [, bump] = useState(0);
   const [scroll, setScroll] = useState(0);
-  const conv = useRef({ id: null, entries: [], session: null, last: null, fresh: false, turn: null, note: '', noteUpTo: 0 });
-  const rerender = () => bump((n) => n + 1);
-  const full = useRef({}); // accounts that just hit their limit: { 'claude/work': epoch ms }
+  const [spinTick, setSpinTick] = useState(0);
 
-  // Saved Hydra chats (from any machine, when synced) first, then the agents' own sessions of every account.
+  const conv = useRef({ id: null, entries: [], session: null, last: null, fresh: false, turn: null, status: '', startedAt: 0, toolCount: 0, tokens: { input: 0, cached: 0, output: 0 }, note: '', noteUpTo: 0 });
+  const histRef = useRef({ idx: -1, draft: '' });
+  const dragRef = useRef(null);
+  const screenMapRef = useRef({ rows: new Map(), promptRows: new Map() });
+  const toastTimer = useRef(null);
+  const rerender = () => bump((n) => n + 1);
+  const full = useRef({});
+
+  const flash = (msg) => {
+    setToast(msg);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(''), 3200);
+  };
+  useEffect(() => () => clearTimeout(toastTimer.current), []);
+
+  const busy = Boolean(conv.current.turn);
+  useEffect(() => {
+    if (!busy) return undefined;
+    const id = setInterval(() => setSpinTick((v) => v + 1), 160);
+    return () => clearInterval(id);
+  }, [busy]);
+
   const recent = useMemo(() => {
     const all = find !== null;
     const list = sessions || [
       ...listChats({ dir: chatDir, limit: all ? 500 : 4 }).map((chat) => ({ chat, id: chat.id, provider: chat.last?.agent || 'claude', account: chat.last?.account, pct: 0, mtimeMs: Date.parse(chat.updatedAt), cwd: chat.cwd, title: `${chat.machine === os.hostname() ? '' : `[${chat.machine}] `}${chat.title}` })),
-      ...listSessions({ limit: all ? 1000 : 6 }), // shortcut: reads every session file (0.4 s for 85). Index them if this gets slow.
+      ...listSessions({ limit: all ? 1000 : 6 }),
     ];
     const words = (find || '').toLowerCase().split(/\s+/).filter(Boolean);
     return list.filter((s) => words.every((w) => [s.title, s.cwd, s.provider, s.account].join(' ').toLowerCase().includes(w)));
   }, [sessions, chatOn, find]);
-  // Picking an account reads usage files, so do it once per agent, not on every key press.
-  const picks = useMemo(() => ({}), []);
+
+  const picks = useMemo(() => ({}), [cfg]);
   const pick = (agent) => (picks[agent] ??= pickAccount(agent, { cfg }));
-  // Routes pick only the first message's target. After that the chat keeps its agent, model and effort
-  // unless you change a picker: each change makes the agent read the whole chat again without the prompt cache.
   const last = conv.current.last;
   const keep = last && (!override.agent || override.agent === last.agent) ? { agent: last.agent, model: last.model, effort: last.effort } : {};
-  const routed = last ? '' : prompt;
+  const slashPreview = parseSlashCommand(prompt);
+  const routed = last || slashPreview ? '' : prompt;
   const target = resolveTarget({ prompt: routed, cwd, override: { ...keep, ...override }, cfg, pick });
   const route = matchRoute(routed, cfg);
 
-  const options = (field) =>
+  const rawOptions = (field) =>
     field === 'agent' ? AGENTS
       : field === 'account' ? ['auto', ...listAccounts(target.agent, cfg)]
       : field === 'model' ? [null, ...cfg.agents[target.agent].models]
       : [null, ...cfg.agents[target.agent].efforts];
-  const labels = CHIPS.map((f) => chipLabel(f, target[f]));
+
+  const filteredOptions = (field) => {
+    const base = rawOptions(field);
+    const q = menuFilter.trim().toLowerCase();
+    if (!q) return base;
+    const hits = base.filter((o) => {
+      const name = String(show(field, o)).toLowerCase();
+      const desc = field === 'model' ? modelLabel(target.agent, o, cfg).toLowerCase() : '';
+      return name.includes(q) || desc.includes(q);
+    });
+    if (field === 'model' && menuFilter.trim() && !hits.includes(menuFilter.trim())) hits.push(menuFilter.trim());
+    return hits.length ? hits : base;
+  };
+
+  const openMenu = (idx) => {
+    const field = CHIPS[idx];
+    const opts = rawOptions(field);
+    const curVal = field === 'account' && override.account === undefined && cfg.defaults.account === 'auto' ? 'auto' : target[field];
+    const curIdx = Math.max(0, opts.findIndex((o) => o === curVal));
+    setChip(idx);
+    setMenuFilter('');
+    setMenuIdx(curIdx);
+    setFocus('menu');
+  };
+
+  const labels = CHIPS.map((f, i) => chipLabel(f, target[f], focus === 'menu' && chip === i));
   const spans = chipColumns(labels, columns);
 
   const choose = (field, value) => {
-    // A new agent resets the agent-specific choices.
     setOverride((o) => (field === 'agent' ? { agent: value } : { ...o, [field]: value === 'auto' ? undefined : value }));
+    setMenuFilter('');
     setFocus('prompt');
   };
+
+  const toggleMouse = (force) => {
+    const next = typeof force === 'boolean' ? force : !mouseOn;
+    setMouseOn(next);
+    if (stdout?.isTTY) stdout.write(next ? '\x1b[?1002h\x1b[?1006h' : '\x1b[?1002l\x1b[?1006l');
+    flash(next ? 'Mouse mode ON (wheel scroll, click dropdowns, drag to copy)' : 'Mouse mode OFF (raw terminal highlight enabled)');
+  };
+
   const finish = (result) => {
     conv.current.turn?.stop();
     onDone?.(result);
     exit();
   };
 
-  // One message: route it, run the agent headless, stream its events into the transcript.
-  // An automatic account (not picked by hand or bound to the project) follows usage. See nextTarget.
+  const addNotice = (text) => {
+    if (!chatOn) openChat();
+    conv.current.entries.push({ kind: 'notice', text });
+    setScroll(0);
+    rerender();
+  };
+
   const autoAccount = (t) => override.account === undefined && !findBoundProfile(cfg, t.agent, cwd) && cfg.defaults.account === 'auto';
   const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined } = {}) => {
     const c = conv.current;
@@ -258,22 +386,25 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       c.entries.push({ kind: 'error', text: 'Every account is out of usage. Pick an agent or account by hand, or wait for a reset.' });
       return rerender();
     }
-    if (auto) picks[t.agent] = t.account; // so the pickers show where the message really goes
+    if (auto) picks[t.agent] = t.account;
     if (t.agent !== base.agent || t.account !== base.account) c.entries.push({ kind: 'notice', text: `${base.agent} · ${base.account} is near its limit: using ${t.agent} · ${t.account}` });
-    // Same agent: continue its native session, copied into the new account if the account changed.
-    const sameAgent = c.session && c.last && !c.fresh && c.last.agent === t.agent;
+    const sameAgent = c.session && c.last && !c.fresh && c.last.agent === t.agent && (c.last.model || null) === (t.model || null);
     const same = Boolean(sameAgent && (c.last.account === t.account || moveSession(t.agent, c.session, c.last.account, t.account, { cfg })));
     if (!retry) c.userAt = c.entries.length;
     const prior = c.entries.slice(0, c.userAt);
-    // A retry after the agent already acted: tell the next one what ran, so it checks before redoing it.
     const ran = retry ? c.entries.slice(c.userAt + 1).filter((e) => e.kind === 'tool') : [];
     const ask = ran.length ? `${text}
 
 (The previous agent was cut off on a usage limit while doing this. It had already run: ${ran.map((e) => `${e.tool} ${e.detail || ''}`.trim()).join('; ')}. Check git diff and the files before you redo any of it.)` : text;
     if (!retry) c.entries.push({ kind: 'user', text });
-    c.entries.push({ kind: 'turn', agent: t.agent, text: [t.agent, t.account, t.model, t.effort].filter(Boolean).join(' · ') });
+    c.entries.push({ kind: 'turn', agent: t.agent, text: [t.agent, t.account === 'default' ? 'main' : t.account, t.model, t.effort].filter(Boolean).join(' · ') });
     if (!same) c.session = null;
     c.fresh = false;
+    c.status = 'Starting…';
+    c.startedAt = Date.now();
+    c.toolCount = 0;
+    histRef.current = { idx: -1, draft: '' };
+    setSelection(null);
     setScroll(0);
     setPrompt('');
     const signalFile = signalPath();
@@ -282,18 +413,30 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     let limited = false;
     turn.on('event', (e) => {
       if ((e.error && isLimitError(e.error)) || e.usage?.status === 'rejected') limited = true;
-      const last = c.entries[c.entries.length - 1];
+      const lastEntry = c.entries[c.entries.length - 1];
       if (e.session) c.session = e.session;
+      if (e.status) c.status = e.status;
       if (e.text) {
-        if (last?.kind === 'text') last.text += e.text;
+        c.status = 'Writing reply…';
+        if (lastEntry?.kind === 'text') lastEntry.text += e.text;
         else c.entries.push({ kind: 'text', text: e.text, agent: t.agent });
       }
-      if (e.tool) c.entries.push({ kind: 'tool', tool: e.tool, detail: e.detail });
+      if (e.tool) {
+        c.toolCount = (c.toolCount || 0) + 1;
+        c.status = `${e.tool}${e.detail ? ` ${e.detail.slice(0, 44)}` : ''}…`;
+        c.entries.push({ kind: 'tool', tool: e.tool, detail: e.detail });
+      }
       if (e.error) c.entries.push({ kind: 'error', text: e.error });
+      if (e.tokens) {
+        c.tokens = {
+          input: (c.tokens?.input || 0) + (e.tokens.input || 0),
+          cached: (c.tokens?.cached || 0) + (e.tokens.cached || 0),
+          output: (c.tokens?.output || 0) + (e.tokens.output || 0),
+        };
+      }
       if (e.context) {
         const pct = (100 * e.context) / (e.window || contextWindow(t, e.context));
         c.ctxPct = Math.round(pct);
-        // Never compact: past the threshold, the next message starts a fresh session with the conversation so far.
         if (pct >= Number(process.env.HYDRA_THRESHOLD || 70) && !c.fresh) {
           c.fresh = true;
           c.entries.push({ kind: 'notice', text: `context ${c.ctxPct}%: the next message starts a fresh session with this conversation` });
@@ -302,26 +445,24 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       if (e.done) end();
       rerender();
     });
-    // The turn ends at the agent's result. The process can run on for a while after it (SessionEnd hooks).
     let ended = false;
     const end = () => {
       if (ended) return;
       ended = true;
       c.turn = null;
+      c.status = '';
       c.last = t;
-      // Out of usage: mark the account and send the same message again on the next one.
       if (limited && auto && retry < 4) {
         full.current[`${t.agent}/${t.account}`] = Date.now();
         c.entries.push({ kind: 'notice', text: `${t.agent} · ${t.account} is out of usage: sending again on another account` });
         setTimeout(() => send(text, base, { retry: retry + 1, auto, agentPinned }), 0);
         return rerender();
       }
-      // The agent ran `hydra switch ...`: move to that target and let it continue.
       const req = takeSignal(signalFile);
       if (req) {
         try {
           const next = resolveSwitch(req, t, { cfg, cwd });
-          c.fresh = true; // a switch always ends the current session, `hydra switch fresh` included
+          c.fresh = true;
           setOverride({ agent: next.agent, account: next.account, model: next.model ?? undefined, effort: next.effort ?? undefined });
           c.entries.push({ kind: 'notice', text: `switched to ${next.agent} · ${next.account}` });
           setTimeout(() => send(HANDOFF_PROMPT, next, { auto: false }), 0);
@@ -336,136 +477,494 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     turn.on('exit', end);
     rerender();
   };
-  // Folds new messages into the rolling handover note in the background. One update at a time.
-  const refreshNote = () => {
+
+  const refreshNote = ({ force = false } = {}) => {
     const c = conv.current;
     const upTo = c.entries.length;
-    if (c.noting || !c.entries.slice(c.noteUpTo).some((e) => e.kind === 'text')) return;
-    // A short chat goes over whole (handoffPrompt sends up to 40k characters), so the note is not needed yet.
-    if (!c.note && transcriptText(c.entries).length < NOTE_FROM) return;
+    if (c.noting || (!force && !c.entries.slice(c.noteUpTo).some((e) => e.kind === 'text'))) return Promise.resolve(c.note);
+    if (!force && !c.note && transcriptText(c.entries).length < NOTE_FROM) return Promise.resolve(null);
     c.noting = true;
-    noteWriter({ note: c.note, entries: c.entries.slice(c.noteUpTo, upTo), cfg }).then((note) => {
+    return noteWriter({ note: c.note, entries: c.entries.slice(c.noteUpTo, upTo), cfg }).then((note) => {
       c.noting = false;
       if (note) Object.assign(c, { note, noteUpTo: upTo });
       if (note && conv.current === c) save();
-      if (conv.current === c && c.entries.length > upTo && note) refreshNote(); // messages arrived meanwhile
+      if (conv.current === c && c.entries.length > upTo && note && !force) refreshNote();
+      rerender();
+      return note;
     });
   };
-  // Saves the chat after each turn and note update. With sync set up, it goes to the other machines too.
+
   const save = () => {
     if (saveChat(conv.current, { cwd, dir: chatDir })) pushChats(chatDir);
   };
-  const openChat = (entries = [], session = null, last = null, saved = null) => {
-    conv.current = { id: saved?.id || newChatId(), entries, session, last, fresh: false, turn: null, note: saved?.note || '', noteUpTo: saved?.noteUpTo || 0 };
+  const openChat = (entries = [], session = null, lastTarget = null, saved = null) => {
+    conv.current = {
+      id: saved?.id || newChatId(),
+      entries,
+      session,
+      last: lastTarget,
+      fresh: false,
+      turn: null,
+      status: '',
+      startedAt: 0,
+      toolCount: 0,
+      tokens: { input: 0, cached: 0, output: 0 },
+      note: saved?.note || '',
+      noteUpTo: saved?.noteUpTo || 0,
+    };
     setChatOn(true);
+    setScroll(0);
+    setSelection(null);
     setFocus('prompt');
     if (entries.length) refreshNote();
   };
 
-  useInput((input, key) => {
-    for (const m of parseMouse(input)) {
-      if (!m.press || m.button !== 0) continue;
-      const hit = m.y === 1 ? spans.findIndex(([a, b]) => m.x >= a && m.x <= b) : -1;
-      if (hit >= 0) {
-        setChip(hit);
-        setMenuIdx(0);
-        setFocus('menu');
-      } else if (focus === 'menu' && m.y >= menuTop && m.y < menuTop + options(CHIPS[chip]).length) {
-        choose(CHIPS[chip], options(CHIPS[chip])[m.y - menuTop]);
-      }
+  const runSlash = (parsed) => {
+    const { cmd, arg } = parsed;
+    const c = conv.current;
+    setPrompt('');
+    if (cmd === '/quit') return finish(null);
+    if (cmd === '/resume') {
+      setChatOn(false);
+      setFind(arg || '');
+      setSel(0);
+      return setFocus('sessions');
     }
-    if (parseMouse(input).length) return;
+    if (cmd === '/new') {
+      openChat();
+      return flash('Started a new chat');
+    }
+    if (cmd === '/effort') {
+      if (!arg) return openMenu(3);
+      const val = arg.toLowerCase() === 'default' || arg.toLowerCase() === 'reset' ? null : arg.toLowerCase();
+      const allowed = cfg.agents[target.agent].efforts;
+      if (val && !allowed.includes(val)) return flash(`Effort for ${target.agent}: ${allowed.join(', ')}, or default`);
+      choose('effort', val);
+      return flash(`Effort set to ${val ?? 'default'}`);
+    }
+    if (cmd === '/model') {
+      if (!arg) return openMenu(2);
+      if (arg.toLowerCase() === 'default' || arg.toLowerCase() === 'reset') {
+        choose('model', null);
+        return flash('Model reset to agent default');
+      }
+      const exact = cfg.agents[target.agent].models.find((m) => m.toLowerCase() === arg.toLowerCase());
+      const fuzzy = exact || cfg.agents[target.agent].models.find((m) => m.toLowerCase().includes(arg.toLowerCase())) || arg;
+      choose('model', fuzzy);
+      return flash(`Model set to ${fuzzy}`);
+    }
+    if (cmd === '/models') {
+      flash('Refreshing live models…');
+      refreshLiveModels().then((agy) => {
+        const nextCfg = loadConfig();
+        setCfg(nextCfg);
+        flash(`Models loaded: claude (${nextCfg.agents.claude.models.length}), codex (${nextCfg.agents.codex.models.length}), agy (${agy.length || nextCfg.agents.agy.models.length})`);
+      });
+      return undefined;
+    }
+    if (cmd === '/agent') {
+      if (!arg) return openMenu(0);
+      const a = arg.toLowerCase();
+      if (!AGENTS.includes(a)) return flash(`Choose agent: ${AGENTS.join(', ')}`);
+      choose('agent', a);
+      return flash(`Agent set to ${a}`);
+    }
+    if (cmd === '/account') {
+      if (!arg) return openMenu(1);
+      const a = arg.toLowerCase() === 'main' ? 'default' : arg;
+      const valid = ['auto', ...listAccounts(target.agent, cfg)];
+      if (!valid.includes(a)) return flash(`Accounts for ${target.agent}: ${valid.map((x) => (x === 'default' ? 'main' : x)).join(', ')}`);
+      choose('account', a);
+      return flash(`Account set to ${arg}`);
+    }
+    if (cmd === '/compact') {
+      if (arg && AGENTS.includes(arg.toLowerCase())) setOverride((o) => ({ ...o, agent: arg.toLowerCase() }));
+      c.fresh = true;
+      c.session = null;
+      refreshNote({ force: true }).then((note) => {
+        addNotice(note ? 'Compacted conversation into rolling handover note. Next message starts a fresh low-token session.' : 'Marked session fresh. Next message starts a clean session with recent context.');
+      });
+      return undefined;
+    }
+    if (cmd === '/copy') {
+      const text = extractCopyText(c.entries, prompt, arg);
+      if (!text) return flash('Nothing to copy yet');
+      copyToClipboard(text, stdout);
+      return flash(`✓ Copied ${arg || 'last reply'} (${text.length} chars) to clipboard`);
+    }
+    if (cmd === '/tools') {
+      setVerboseTools((v) => {
+        flash(!v ? 'Expanded all tool calls' : 'Collapsed repetitive tool calls');
+        return !v;
+      });
+      return undefined;
+    }
+    if (cmd === '/mouse') {
+      const force = arg === 'on' ? true : arg === 'off' ? false : undefined;
+      return toggleMouse(force);
+    }
+    if (cmd === '/undo') {
+      const lastUser = [...c.entries.keys()].reverse().find((i) => c.entries[i].kind === 'user');
+      if (lastUser === undefined) return flash('Nothing to undo');
+      c.entries.splice(lastUser);
+      c.fresh = true;
+      rerender();
+      return flash('Removed last turn (next message starts from remaining history)');
+    }
+    if (cmd === '/note') {
+      if (arg.toLowerCase() === 'refresh') {
+        flash('Refreshing handover note…');
+        return refreshNote({ force: true }).then((n) => addNotice(n ? `Handover note:\n${n}` : 'Not enough conversation yet to summarize.'));
+      }
+      return addNotice(c.note ? `Handover note:\n${c.note}` : 'No handover note yet. Run `/note refresh` or `/compact` to build one now.');
+    }
+    if (cmd === '/diff') {
+      const g = gitState(cwd);
+      return addNotice(g ? `Git state (${cwd}):\n\`\`\`\n${g}\n\`\`\`` : `No git repository or changes in ${cwd}.`);
+    }
+    if (cmd === '/status') {
+      const tok = c.tokens || { input: 0, cached: 0, output: 0 };
+      const totalIn = tok.input + tok.cached;
+      const cacheHit = totalIn > 0 ? `${Math.round((100 * tok.cached) / totalIn)}%` : 'n/a';
+      const usageLines = AGENTS.flatMap((ag) =>
+        listAccounts(ag, cfg).map((ac) => {
+          const u = readUsage(ag, ac, { cfg });
+          const win = u?.windows?.map((w) => `${w.label} ${Math.round(w.usedPct)}%`).join(' ') || 'no usage data';
+          return `- **${ag}/${ac === 'default' ? 'main' : ac}**: ${win}`;
+        }),
+      );
+      return addNotice([
+        `### Session status`,
+        `- **Target**: \`${target.agent}\` · account \`${target.account === 'default' ? 'main' : target.account}\` · model \`${target.model || 'default'}\` · effort \`${target.effort || 'default'}\``,
+        `- **Context**: ${c.ctxPct != null ? `${c.ctxPct}%` : '0%'} · **Tokens**: ${(totalIn + tok.output).toLocaleString()} (cache hit: ${cacheHit})`,
+        ...usageLines,
+      ].join('\n'));
+    }
+    if (cmd === '/doctor') return addNotice(`### Hydra doctor\n\`\`\`\n${doctorReport({ cfg })}\n\`\`\``);
+    if (cmd === '/help') {
+      return addNotice([
+        `### Commands & shortcuts`,
+        ...SLASH_COMMANDS.map((s) => `- \`${s.cmd}${s.args ? ` ${s.args}` : ''}\` — ${s.desc}`),
+        `- **Keys**: \`Enter\` send · \`Shift+Enter\` / \`Alt+Enter\` newline · \`Tab\` autocomplete / pickers · \`Wheel\` / \`PgUp\`/\`PgDn\` scroll · \`Drag\` or \`Ctrl+Y\` copy · \`Ctrl+T\` expand tools · \`Alt+M\` raw select`,
+      ].join('\n'));
+    }
+    return undefined;
+  };
 
-    if (key.ctrl && input === 'c') return finish(null);
-    if (focus === 'menu') {
-      const opts = options(CHIPS[chip]);
-      if (key.escape) setFocus('chips');
-      else if (key.upArrow) setMenuIdx((i) => (i + opts.length - 1) % opts.length);
-      else if (key.downArrow) setMenuIdx((i) => (i + 1) % opts.length);
-      else if (key.return) choose(CHIPS[chip], opts[menuIdx]);
-      return;
-    }
-    if (focus === 'chips') {
-      if (key.escape || key.tab) setFocus('prompt');
-      else if (key.leftArrow) setChip((c) => (c + 3) % 4);
-      else if (key.rightArrow) setChip((c) => (c + 1) % 4);
-      else if (key.return || key.downArrow) {
-        setMenuIdx(0);
-        setFocus('menu');
+  // Layout metrics used by both rendering and mouse interaction
+  const optsForChip = focus === 'menu' ? filteredOptions(CHIPS[chip]) : [];
+  const menuScroll = Math.max(0, Math.min(menuIdx - MENU_MAX + 1, optsForChip.length - MENU_MAX));
+  const shownOpts = optsForChip.slice(menuScroll, menuScroll + MENU_MAX);
+  const menuHasMore = optsForChip.length > MENU_MAX;
+  const menuHeaderRows = 2 + (menuFilter ? 1 : 0) + (menuScroll > 0 ? 1 : 0);
+  const menuBoxRows = focus === 'menu' ? shownOpts.length + menuHeaderRows + (menuScroll + MENU_MAX < optsForChip.length ? 1 : 0) + 1 : 0;
+  const menuFirstItemY = 3 + menuHeaderRows; // 1-based terminal row of shownOpts[0]
+
+  const promptInnerW = Math.max(12, panelW - 6);
+  const wrappedPrompt = wrapPrompt(prompt, cursor, promptInnerW);
+  const promptScroll = Math.max(0, Math.min(wrappedPrompt.row - MAX_PROMPT_ROWS + 1, wrappedPrompt.lines.length - MAX_PROMPT_ROWS));
+  const visiblePromptLines = wrappedPrompt.lines.slice(promptScroll, promptScroll + MAX_PROMPT_ROWS);
+
+  const slashSuggestions = focus === 'prompt' ? matchSlashSuggestions(prompt) : [];
+  const fileSuggestions = focus === 'prompt' && !slashSuggestions.length ? completeAtFile(prompt, cursor, cwd) : [];
+  const suggestRows = slashSuggestions.length ? Math.min(4, slashSuggestions.length) + 1 : fileSuggestions.length ? Math.min(4, fileSuggestions.length) + 1 : 0;
+
+  const extraPrompt = Math.max(0, visiblePromptLines.length - 1);
+  const chatHeight = Math.max(3, rows - 11 - menuBoxRows - extraPrompt - suggestRows);
+  const allChatLines = useMemo(() => (chatOn ? chatLines(conv.current.entries, panelW - 2, { verboseTools }) : []), [chatOn, conv.current.entries.length, conv.current.turn, conv.current.entries[conv.current.entries.length - 1]?.text, verboseTools, panelW]);
+  const totalLinesWithSpinner = allChatLines.length + (busy ? 1 : 0);
+  const maxScroll = Math.max(0, totalLinesWithSpinner - chatHeight);
+  const effScroll = Math.min(scroll, maxScroll);
+
+  const scrollBy = (delta) => setScroll((v) => Math.max(0, Math.min(maxScroll, Math.min(v, maxScroll) + delta)));
+
+  useInput((input, key) => {
+    const mouseEvents = parseMouse(input);
+    if (mouseEvents.length) {
+      for (const m of mouseEvents) {
+        // Wheel up (64) / wheel down (65)
+        if (m.button === 64 || m.button === 65) {
+          const up = m.button === 64;
+          if (focus === 'menu' && optsForChip.length) {
+            setMenuIdx((i) => (up ? Math.max(0, i - 1) : Math.min(optsForChip.length - 1, i + 1)));
+          } else if (chatOn) {
+            scrollBy(up ? 3 : -3);
+          } else if (recent.length) {
+            setFocus('sessions');
+            setSel((i) => (up ? Math.max(0, i - 1) : Math.min(recent.length - 1, i + 1)));
+          }
+          continue;
+        }
+
+        // Left button drag motion (button 32)
+        if (m.button === 32 && dragRef.current) {
+          dragRef.current.endX = m.x;
+          dragRef.current.endY = m.y;
+          dragRef.current.moved = true;
+          setSelection({ x1: dragRef.current.startX, y1: dragRef.current.startY, x2: m.x, y2: m.y, text: '' });
+          continue;
+        }
+
+        // Left button release (button 0, press === false)
+        if (m.button === 0 && !m.press && dragRef.current) {
+          const d = dragRef.current;
+          dragRef.current = null;
+          if (d.moved && (d.startX !== d.endX || d.startY !== d.endY)) {
+            const norm = normSelection({ x1: d.startX, y1: d.startY, x2: d.endX, y2: d.endY });
+            const map = screenMapRef.current.rows;
+            const picked = [];
+            for (let y = norm.y1; y <= norm.y2; y++) {
+              const info = map.get(y);
+              if (!info) continue;
+              const startCol = y === norm.y1 ? Math.max(0, norm.x1 - info.x) : 0;
+              const endCol = y === norm.y2 ? Math.max(0, norm.x2 - info.x + 1) : info.text.length;
+              picked.push(info.text.slice(startCol, endCol).replace(/\s+$/, ''));
+            }
+            const copied = picked.join('\n').replace(/^\n+|\n+$/g, '');
+            if (copied) {
+              copyToClipboard(copied, stdout);
+              setSelection({ ...norm, text: copied });
+              flash(`✓ Copied ${copied.length} chars (Ctrl+C copies again · Esc clears)`);
+            } else setSelection(null);
+          }
+          continue;
+        }
+
+        if (!m.press || m.button !== 0) continue;
+
+        // Left button press
+        const hitChip = m.y === 1 ? spans.findIndex(([a, b]) => m.x >= a && m.x <= b) : -1;
+        if (hitChip >= 0) {
+          setSelection(null);
+          if (focus === 'menu' && chip === hitChip) {
+            setMenuFilter('');
+            setFocus('prompt');
+          } else openMenu(hitChip);
+          continue;
+        }
+
+        if (focus === 'menu') {
+          const itemIdx = m.y - menuFirstItemY;
+          if (itemIdx >= 0 && itemIdx < shownOpts.length && m.x >= panelX) {
+            choose(CHIPS[chip], shownOpts[itemIdx]);
+          } else {
+            // Clicking outside an open dropdown closes it cleanly.
+            setMenuFilter('');
+            setFocus('prompt');
+          }
+          continue;
+        }
+
+        // Click inside prompt box moves cursor; drag starts text selection.
+        const pRow = screenMapRef.current.promptRows.get(m.y);
+        if (pRow) {
+          setFocus('prompt');
+          const col = Math.max(0, Math.min(pRow.line.text.length, m.x - pRow.x));
+          setInput(({ text }) => ({ text, pos: Math.min(text.length, pRow.line.start + col) }));
+        }
+        setSelection(null);
+        dragRef.current = { startX: m.x, startY: m.y, endX: m.x, endY: m.y, moved: false };
       }
       return;
     }
+
+    const ev = decodeKey(input, key);
+    if (ev.kind === 'noop') return;
+
+    // Ctrl+C copies active selection if highlighted; otherwise exits Hydra.
+    if (ev.kind === 'ctrl' && ev.ch === 'c') {
+      if (selection?.text) {
+        copyToClipboard(selection.text, stdout);
+        setSelection(null);
+        return flash('✓ Copied selection to clipboard');
+      }
+      return finish(null);
+    }
+    if (ev.kind === 'alt' && ev.ch === 'm') return toggleMouse();
+    if (ev.kind === 'ctrl' && ev.ch === 'y') {
+      const text = extractCopyText(conv.current.entries, prompt, '');
+      if (text) {
+        copyToClipboard(text, stdout);
+        flash(`✓ Copied ${text.length} chars to clipboard`);
+      } else flash('Nothing to copy yet');
+      return;
+    }
+    if (ev.kind === 'ctrl' && ev.ch === 't') {
+      setVerboseTools((v) => {
+        flash(!v ? 'Expanded all tool calls' : 'Collapsed repetitive tool calls');
+        return !v;
+      });
+      return;
+    }
+
+    if (selection && ev.kind === 'escape') return setSelection(null);
+    if (selection) setSelection(null);
+
+    if (focus === 'menu') {
+      const opts = filteredOptions(CHIPS[chip]);
+      if (ev.kind === 'escape') {
+        if (menuFilter) setMenuFilter('');
+        else setFocus('prompt');
+      } else if (ev.kind === 'tab') {
+        const next = (chip + (ev.shift ? 3 : 1)) % 4;
+        openMenu(next);
+      } else if (ev.kind === 'up') setMenuIdx((i) => (i + opts.length - 1) % opts.length);
+      else if (ev.kind === 'down') setMenuIdx((i) => (i + 1) % opts.length);
+      else if (ev.kind === 'pageUp') setMenuIdx((i) => Math.max(0, i - MENU_MAX));
+      else if (ev.kind === 'pageDown') setMenuIdx((i) => Math.min(opts.length - 1, i + MENU_MAX));
+      else if (ev.kind === 'backspace') {
+        setMenuFilter((f) => f.slice(0, -1));
+        setMenuIdx(0);
+      } else if (ev.kind === 'return' && opts.length) choose(CHIPS[chip], opts[Math.min(menuIdx, opts.length - 1)]);
+      else if (ev.kind === 'text' && /^[a-zA-Z0-9._[\]-]+$/.test(ev.text)) {
+        setMenuFilter((f) => f + ev.text);
+        setMenuIdx(0);
+      }
+      return;
+    }
+
+    if (focus === 'chips') {
+      if (ev.kind === 'escape') setFocus('prompt');
+      else if (ev.kind === 'tab') {
+        const next = chip + (ev.shift ? -1 : 1);
+        if (next < 0 || next >= 4) setFocus('prompt');
+        else setChip(next);
+      } else if (ev.kind === 'left') setChip((c) => (c + 3) % 4);
+      else if (ev.kind === 'right') setChip((c) => (c + 1) % 4);
+      else if (ev.kind === 'return' || ev.kind === 'down') openMenu(chip);
+      return;
+    }
+
     if (focus === 'sessions') {
       const s = recent[sel];
-      if (key.escape || (key.upArrow && sel === 0)) {
-        if (key.escape) setFind(null);
+      if (ev.kind === 'escape' || (ev.kind === 'up' && sel === 0)) {
+        if (ev.kind === 'escape') setFind(null);
         setFocus('prompt');
-      }
-      else if (key.upArrow) setSel((i) => i - 1);
-      else if (key.downArrow) setSel((i) => Math.min(recent.length - 1, i + 1));
-      else if (key.return && s?.chat) {
-        // A saved chat. On the machine that ran it, resume the native session. Elsewhere, hand it over.
+      } else if (ev.kind === 'up') setSel((i) => i - 1);
+      else if (ev.kind === 'down') setSel((i) => Math.min(recent.length - 1, i + 1));
+      else if (ev.kind === 'pageUp') setSel((i) => Math.max(0, i - 8));
+      else if (ev.kind === 'pageDown') setSel((i) => Math.min(recent.length - 1, i + 8));
+      else if (ev.kind === 'return' && s?.chat) {
         const here = s.chat.machine === os.hostname() && s.chat.last;
         if (here) setOverride({ agent: s.chat.last.agent, account: s.chat.last.account });
         const notes = resumeNotes(s.chat, cwd).map((text) => ({ kind: 'notice', text }));
         openChat([...s.chat.entries, ...notes], here ? s.chat.session : null, here ? s.chat.last : null, s.chat);
-      } else if (key.return && s) {
-        // Resume: same agent and account, same native session.
+      } else if (ev.kind === 'return' && s) {
         const account = s.account || 'default';
         setOverride({ agent: s.provider, account });
         openChat(fromSession(s), s.id, { agent: s.provider, account });
-      } else if (input === 'h' && s) openChat(fromSession(s)); // hand off: the chosen agent gets the conversation
+      } else if (ev.kind === 'text' && ev.text === 'h' && s) openChat(fromSession(s));
       return;
     }
-    // prompt
+
+    // Prompt focus
     const c = conv.current;
     if (chatOn) {
-      if (key.escape) {
+      if (ev.kind === 'escape') {
         if (c.turn) c.turn.stop();
         else setChatOn(false);
         return;
       }
-      if (key.pageUp) return setScroll((v) => v + 10);
-      if (key.pageDown) return setScroll((v) => Math.max(0, v - 10));
-    } else {
-      if (key.escape) return finish(null);
-      if (key.downArrow && recent.length && !prompt.includes('\n')) return setFocus('sessions');
+      if (ev.kind === 'pageUp') return scrollBy(Math.max(4, chatHeight - 2));
+      if (ev.kind === 'pageDown') return scrollBy(-Math.max(4, chatHeight - 2));
+      if (ev.kind === 'scrollUp') return scrollBy(3);
+      if (ev.kind === 'scrollDown') return scrollBy(-3);
+      if (ev.kind === 'docHome') return setScroll(maxScroll);
+      if (ev.kind === 'docEnd') return setScroll(0);
+    } else if (ev.kind === 'escape') {
+      return finish(null);
     }
-    if (key.tab) return setFocus('chips');
-    if (key.ctrl && input === 'r') return setOverride({});
-    if (key.ctrl && input === 'u') return setPrompt('');
-    if (key.ctrl && input === 'a') return setInput(({ text }) => ({ text, pos: 0 }));
-    if (key.ctrl && input === 'e') return setInput(({ text }) => ({ text, pos: text.length }));
-    if (key.leftArrow) return setInput(({ text, pos }) => ({ text, pos: Math.max(0, pos - 1) }));
-    if (key.rightArrow) return setInput(({ text, pos }) => ({ text, pos: Math.min(text.length, pos + 1) }));
-    if (chatOn && key.ctrl && input === 'o') {
-      // Show the handover note the next agent would get.
-      c.entries.push({ kind: 'notice', text: c.note ? `Handover note:\n${c.note}` : 'No handover note yet. It starts once the chat is too long to hand over whole.' });
+
+    if (ev.kind === 'tab') {
+      // Tab autocompletes `/command` or `@file` when typing one; otherwise focuses the top-right pickers.
+      if (!ev.shift && slashSuggestions.length && prompt.trim() !== slashSuggestions[0].cmd) {
+        const completed = `${slashSuggestions[0].cmd}${slashSuggestions[0].args ? ' ' : ''}`;
+        return setPrompt(completed);
+      }
+      if (!ev.shift && fileSuggestions.length) {
+        const topHit = fileSuggestions[0];
+        const nextText = prompt.slice(0, topHit.tokenStart) + topHit.value + (topHit.isDir ? '' : ' ') + prompt.slice(cursor);
+        const nextPos = topHit.tokenStart + topHit.value.length + (topHit.isDir ? 0 : 1);
+        return setInput({ text: nextText, pos: nextPos });
+      }
+      setChip(ev.shift ? 3 : 0);
+      return setFocus('chips');
+    }
+
+    if (ev.kind === 'ctrl' && ev.ch === 'r') {
+      setOverride({});
+      return flash('Pickers reset to automatic');
+    }
+    if (ev.kind === 'ctrl' && ev.ch === 'u') return setPrompt('');
+    if (ev.kind === 'ctrl' && ev.ch === 'k') return setInput(({ text, pos }) => ({ text: text.slice(0, pos) + text.slice(lineEnd(text, pos)), pos }));
+    if (ev.kind === 'ctrl' && ev.ch === 'w') return setInput(({ text, pos }) => { const b = wordBoundaryLeft(text, pos); return { text: text.slice(0, b) + text.slice(pos), pos: b }; });
+    if (ev.kind === 'ctrl' && ev.ch === 'a') return setInput(({ text, pos }) => ({ text, pos: lineHome(text, pos) }));
+    if (ev.kind === 'ctrl' && ev.ch === 'e') return setInput(({ text, pos }) => ({ text, pos: lineEnd(text, pos) }));
+    if (ev.kind === 'home') return setInput(({ text, pos }) => ({ text, pos: lineHome(text, pos) }));
+    if (ev.kind === 'end') {
+      if (chatOn && effScroll > 0 && !prompt) return setScroll(0);
+      return setInput(({ text, pos }) => ({ text, pos: lineEnd(text, pos) }));
+    }
+    if (ev.kind === 'left') return setInput(({ text, pos }) => ({ text, pos: Math.max(0, pos - 1) }));
+    if (ev.kind === 'right') return setInput(({ text, pos }) => ({ text, pos: Math.min(text.length, pos + 1) }));
+    if (ev.kind === 'wordLeft') return setInput(({ text, pos }) => ({ text, pos: wordBoundaryLeft(text, pos) }));
+    if (ev.kind === 'wordRight') return setInput(({ text, pos }) => ({ text, pos: wordBoundaryRight(text, pos) }));
+
+    if (ev.kind === 'up') {
+      const moved = moveCursorVertical(prompt, cursor, promptInnerW, -1);
+      if (moved !== null) return setInput(({ text }) => ({ text, pos: moved }));
+      const sentUsers = c.entries.filter((e) => e.kind === 'user').map((e) => e.text);
+      if (chatOn && sentUsers.length) {
+        if (histRef.current.idx < 0) histRef.current.draft = prompt;
+        const nextIdx = Math.min(sentUsers.length - 1, histRef.current.idx + 1);
+        histRef.current.idx = nextIdx;
+        return setPrompt(sentUsers[sentUsers.length - 1 - nextIdx]);
+      }
+      return;
+    }
+
+    if (ev.kind === 'down') {
+      const moved = moveCursorVertical(prompt, cursor, promptInnerW, 1);
+      if (moved !== null) return setInput(({ text }) => ({ text, pos: moved }));
+      if (chatOn && histRef.current.idx >= 0) {
+        const sentUsers = c.entries.filter((e) => e.kind === 'user').map((e) => e.text);
+        const nextIdx = histRef.current.idx - 1;
+        histRef.current.idx = nextIdx;
+        return setPrompt(nextIdx < 0 ? histRef.current.draft : sentUsers[sentUsers.length - 1 - nextIdx]);
+      }
+      if (!chatOn && recent.length) return setFocus('sessions');
+      return;
+    }
+
+    if (chatOn && ev.kind === 'ctrl' && ev.ch === 'o') {
+      c.entries.push({ kind: 'notice', text: c.note ? `Handover note:\n${c.note}` : 'No handover note yet. Run `/note refresh` or `/compact` to generate one.' });
       setScroll(0);
       return rerender();
     }
-    if (isNewlineKey(input, key)) {
+
+    if (ev.kind === 'newline') {
       return setInput(({ text, pos }) => ({ text: text.slice(0, pos) + '\n' + text.slice(pos), pos: pos + 1 }));
     }
-    if (key.return) {
-      // /resume [words]: go home and list every matching chat and session, from all agents, accounts and machines.
-      const m = /^\/resume(?:\s+(.*))?$/.exec(prompt.trim());
-      if (m && !c.turn) {
-        setPrompt('');
-        setChatOn(false);
-        setFind(m[1] || '');
-        setSel(0);
-        return setFocus('sessions');
+
+    if (ev.kind === 'return') {
+      // Backslash + Enter also inserts a newline (unless it is a known \command).
+      const parsed = parseSlashCommand(prompt);
+      if (!parsed && prompt.endsWith('\\') && cursor === prompt.length) {
+        return setInput(({ text }) => ({ text: text.slice(0, -1) + '\n', pos: text.length }));
       }
+      if (parsed && !c.turn) return runSlash(parsed);
       if (!chatOn) openChat();
       if (prompt.trim()) send(prompt.trim());
       return;
     }
-    if (key.backspace) return setInput(({ text, pos }) => (pos > 0 ? { text: text.slice(0, pos - 1) + text.slice(pos), pos: pos - 1 } : { text, pos }));
-    if (key.delete) return setInput(({ text, pos }) => (pos < text.length ? { text: text.slice(0, pos) + text.slice(pos + 1), pos } : { text, pos }));
-    if (input && !key.ctrl && !key.meta) {
-      const clean = input.replace(/\r\n?/g, '\n');
-      setInput(({ text, pos }) => ({ text: text.slice(0, pos) + clean + text.slice(pos), pos: pos + clean.length }));
+
+    if (ev.kind === 'deleteWordBack') {
+      return setInput(({ text, pos }) => { const b = wordBoundaryLeft(text, pos); return { text: text.slice(0, b) + text.slice(pos), pos: b }; });
+    }
+    if (ev.kind === 'backspace') return setInput(({ text, pos }) => (pos > 0 ? { text: text.slice(0, pos - 1) + text.slice(pos), pos: pos - 1 } : { text, pos }));
+    if (ev.kind === 'delete') return setInput(({ text, pos }) => (pos < text.length ? { text: text.slice(0, pos) + text.slice(pos + 1), pos } : { text, pos }));
+    if (ev.kind === 'text') {
+      setInput(({ text, pos }) => ({ text: text.slice(0, pos) + ev.text + text.slice(pos), pos: pos + ev.text.length }));
     }
   });
 
@@ -477,89 +976,188 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       h(Text, { inverse: active, bold: manual, color: field === 'agent' ? AGENT_COLOR[target.agent] : undefined }, ` ${l} `));
   }));
 
-  const menu = focus === 'menu' && h(Box, { flexDirection: 'column', alignSelf: 'flex-end', borderStyle: 'round', borderColor: 'gray', paddingX: 1 },
-    h(Text, { dimColor: true }, CHIP_HELP[CHIPS[chip]]),
-    options(CHIPS[chip]).map((o, i) => h(Text, { key: String(o), inverse: i === menuIdx }, ` ${show(CHIPS[chip], o)} `)));
+  const menuField = CHIPS[chip];
+  const curFieldVal = menuField === 'account' && override.account === undefined && cfg.defaults.account === 'auto' ? 'auto' : target[menuField];
+  const menu = focus === 'menu' && h(Box, { flexDirection: 'column', alignSelf: 'flex-end', borderStyle: 'round', borderColor: AGENT_COLOR[target.agent] || 'gray', paddingX: 1, width: Math.min(panelW, 56) },
+    h(Box, { justifyContent: 'space-between' },
+      h(Text, { dimColor: true }, CHIP_HELP[menuField]),
+      menuHasMore && h(Text, { dimColor: true }, ` ${menuIdx + 1}/${optsForChip.length}`)),
+    menuFilter ? h(Text, { color: 'cyan' }, `Filter: ${menuFilter}▌`) : null,
+    menuScroll > 0 ? h(Text, { dimColor: true }, `  ↑ ${menuScroll} above`) : null,
+    shownOpts.map((o, j) => {
+      const idx = menuScroll + j;
+      const selected = idx === menuIdx;
+      const active = o === curFieldVal;
+      const name = show(menuField, o);
+      const hint = menuField === 'model' ? modelLabel(target.agent, o, cfg) : '';
+      return h(Box, { key: String(o ?? 'default'), justifyContent: 'space-between' },
+        h(Text, { inverse: selected, bold: active }, ` ${active ? '● ' : '  '}${name} `),
+        hint ? h(Text, { dimColor: true, wrap: 'truncate' }, ` ${hint.slice(0, 24)}`) : null);
+    }),
+    menuScroll + MENU_MAX < optsForChip.length ? h(Text, { dimColor: true }, `  ↓ ${optsForChip.length - menuScroll - MENU_MAX} more (wheel / ↓)`) : null);
 
-  const panelW = columns - 2 - (big ? emblemW + 2 : 0);
-  // What Enter will do: the same choice send() makes, without side effects.
   const nextLine = () => {
     const c = conv.current;
     const t = nextTarget(target, { last: c.last, auto: autoAccount(target), agentPinned: override.agent !== undefined, full: full.current, cfg });
-    const how = c.session && c.last && !c.fresh && c.last.agent === t.agent
+    const modelChanged = c.last && c.last.agent === t.agent && (c.last.model || null) !== (t.model || null);
+    const how = c.session && c.last && !c.fresh && c.last.agent === t.agent && !modelChanged
       ? (c.last.account === t.account ? 'resume session' : `move session from ${c.last.account}`)
       : !c.entries.some((e) => e.kind === 'user') ? 'new session'
       : c.note ? 'new session · handoff note + recent messages' : 'new session · the chat so far';
     const ctx = c.ctxPct != null ? ` · ctx ${c.ctxPct}%` : '';
-    return `Next: ${t.agent} · ${t.account} · ${how}${ctx}`;
+    const cacheWarn = modelChanged ? ' · (model changed: fresh session)' : '';
+    return `Next: ${t.agent} · ${t.account} · ${how}${ctx}${cacheWarn}`;
   };
-  const busy = Boolean(conv.current.turn);
-  const placeholder = chatOn ? (busy ? `${conv.current.last?.agent || target.agent} is working… Esc stops it` : 'Message') : 'Describe a task, or press Enter to start empty';
-  const before = prompt.slice(0, cursor);
-  const at = prompt[cursor];
-  const after = prompt.slice(cursor + 1);
-  const promptContent = !prompt
-    ? h(Text, null, focus === 'prompt' ? h(Text, { inverse: true }, ' ') : null, h(Text, { dimColor: true }, placeholder))
-    : focus !== 'prompt'
-      ? h(Text, null, prompt)
-      : at === '\n'
-        ? h(Text, null, before, h(Text, { inverse: true }, ' '), '\n', after)
-        : h(Text, null, before, h(Text, { inverse: true }, at ?? ' '), after);
-  const promptBox = h(Box, { borderStyle: 'round', borderColor: focus === 'prompt' ? AGENT_COLOR[target.agent] : 'gray', paddingX: 1, marginTop: 1, justifyContent: 'flex-start', alignItems: 'flex-start' },
-    h(Box, { flexShrink: 0 }, h(Text, { color: AGENT_COLOR[target.agent] }, '❯ ')),
-    h(Box, { flexGrow: 1, flexDirection: 'column', alignItems: 'flex-start' }, promptContent));
-  const header = h(Box, { justifyContent: 'space-between' },
+
+  const activeAgent = conv.current.turn ? conv.current.last?.agent || target.agent : target.agent;
+  const placeholder = chatOn
+    ? (busy ? `${activeAgent} is working… type your next prompt or press Esc to stop` : 'Message (/help for commands · @file to attach path)')
+    : 'Describe a task, /help for commands, or Enter to open chat';
+
+  // Left-justified deterministic prompt rendering with explicit line widths so cursor movement & wrapping never shift layout.
+  const promptRowsRendered = !prompt
+    ? [h(Box, { key: 'empty', width: panelW - 4, justifyContent: 'flex-start' },
+        h(Text, { color: AGENT_COLOR[target.agent] }, '❯ '),
+        focus === 'prompt' ? h(Text, { inverse: true }, ' ') : null,
+        h(Text, { dimColor: true, wrap: 'truncate' }, placeholder))]
+    : visiblePromptLines.map((ln, idx) => {
+        const absRow = promptScroll + idx;
+        const pfx = absRow === 0 ? '❯ ' : '  ';
+        const hasCur = focus === 'prompt' && absRow === wrappedPrompt.row;
+        const col = wrappedPrompt.col;
+        const before = hasCur ? ln.text.slice(0, col) : ln.text;
+        const curCh = hasCur ? (ln.text[col] ?? ' ') : '';
+        const after = hasCur ? ln.text.slice(col + 1) : '';
+        return h(Box, { key: absRow, width: panelW - 4, justifyContent: 'flex-start' },
+          h(Text, { color: absRow === 0 ? AGENT_COLOR[target.agent] : undefined, dimColor: absRow > 0 }, pfx),
+          hasCur
+            ? h(Text, null, before, h(Text, { inverse: true }, curCh), after)
+            : h(Text, null, ln.text || ' '));
+      });
+
+  const suggestBar = slashSuggestions.length
+    ? h(Box, { flexDirection: 'column', paddingX: 1, marginTop: 0 },
+        slashSuggestions.slice(0, 4).map((s, i) =>
+          h(Text, { key: s.cmd, dimColor: i > 0 },
+            h(Text, { color: 'cyan', bold: i === 0 }, s.cmd.padEnd(10)),
+            s.args ? h(Text, { dimColor: true }, `${s.args}  `) : '  ',
+            h(Text, { dimColor: true }, s.desc))),
+        h(Text, { dimColor: true }, 'Tab completes · Enter runs'))
+    : fileSuggestions.length
+      ? h(Box, { flexDirection: 'column', paddingX: 1 },
+          h(Text, { dimColor: true }, `Files: ${fileSuggestions.map((f, i) => (i === 0 ? `[${f.value}]` : f.value)).join('  ')}  (Tab completes)`))
+      : null;
+
+  const promptBox = h(Box, { width: panelW, flexDirection: 'column', borderStyle: 'round', borderColor: focus === 'prompt' ? AGENT_COLOR[target.agent] : 'gray', paddingX: 1, marginTop: 1, alignItems: 'flex-start' },
+    ...promptRowsRendered);
+
+  const header = h(Box, { justifyContent: 'space-between', width: panelW },
     big ? h(Box) : h(Logo),
     h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
       chipBar,
       h(Text, { dimColor: true }, route ? `set by route: ${route.name}` : Object.keys(override).length ? 'set by you' : last ? 'kept from this chat' : 'from ~/.hydra/config.json'),
-      h(Text, { dimColor: true }, cwd)));
+      h(Text, { dimColor: true, wrap: 'truncate' }, cwd.slice(-Math.max(20, panelW - 4)))));
+
+  // Track visible text coordinates so mouse drag-to-copy copies clean panel text without borders or ASCII emblem.
+  const rowMap = new Map();
+  const promptRowMap = new Map();
+  const normSel = normSelection(selection);
 
   if (chatOn) {
-    // Header 3 rows, prompt box 4 (+ extra lines), next line 1, footer 2, plus 1 spare. The transcript gets the rest.
-    const menuH = focus === 'menu' ? options(CHIPS[chip]).length + 3 : 0;
-    const extraPrompt = Math.min(6, prompt.split('\n').length - 1);
-    const height = Math.max(3, (stdout?.rows || 30) - 11 - menuH - extraPrompt);
-    const lines = chatLines(conv.current.entries, panelW);
-    const end = Math.max(Math.min(height, lines.length), lines.length - scroll);
-    const shown = lines.slice(Math.max(0, end - height), end);
+    const spin = busy ? spinnerFrame(conv.current.last?.agent || target.agent, spinTick) : null;
+    const elapsed = busy && conv.current.startedAt ? `${Math.max(1, Math.round((Date.now() - conv.current.startedAt) / 1000))}s` : '';
+    const liveRow = busy && spin
+      ? {
+          text: `${spin.glyph} ${spin.label} · ${conv.current.status || 'Thinking…'} (${elapsed}${conv.current.toolCount ? ` · ${conv.current.toolCount} tools` : ''} · Esc to stop)`,
+          runs: [
+            { text: `${spin.glyph} `, color: spin.color, bold: true },
+            { text: `${spin.label} `, color: spin.color, bold: true },
+            { text: `· ${conv.current.status || 'Thinking…'} `, color: '#e2e8f0' },
+            { text: `(${elapsed}${conv.current.toolCount ? ` · ${conv.current.toolCount} tools` : ''} · Esc to stop)`, dim: true },
+          ],
+        }
+      : null;
+
+    const fullLines = liveRow ? [...allChatLines, liveRow] : allChatLines;
+    const end = Math.max(Math.min(chatHeight, fullLines.length), fullLines.length - effScroll);
+    const startIdx = Math.max(0, end - chatHeight);
+    const shown = fullLines.slice(startIdx, end);
+
+    const hasScrollbar = fullLines.length > chatHeight;
+    const thumbSize = hasScrollbar ? Math.max(1, Math.round((chatHeight / fullLines.length) * chatHeight)) : 0;
+    const maxStart = Math.max(1, fullLines.length - chatHeight);
+    const thumbTop = hasScrollbar ? Math.round((startIdx / maxStart) * (chatHeight - thumbSize)) : 0;
+
+    const chatTopY = 4 + menuBoxRows; // 1-based screen row where transcript starts
+    shown.forEach((l, i) => rowMap.set(chatTopY + i, { text: l.text || '', x: panelX }));
+    const promptStartRow = chatTopY + chatHeight + suggestRows + 2; // inside top border of promptBox
+    visiblePromptLines.forEach((ln, i) => {
+      rowMap.set(promptStartRow + i, { text: ln.text || '', x: panelX + 4 });
+      promptRowMap.set(promptStartRow + i, { line: ln, x: panelX + 4 });
+    });
+    screenMapRef.current = { rows: rowMap, promptRows: promptRowMap };
+
+    const selSpanFor = (y, rowX, len) => {
+      if (!normSel || y < normSel.y1 || y > normSel.y2) return null;
+      const a = y === normSel.y1 ? Math.max(0, normSel.x1 - rowX) : 0;
+      const b = y === normSel.y2 ? Math.max(0, normSel.x2 - rowX + 1) : len;
+      return b > a ? [a, b] : null;
+    };
+
     const panelChat = h(Box, { flexDirection: 'column', width: panelW },
       header,
       menu,
-      h(Box, { flexDirection: 'column', height, marginTop: 0 },
-        shown.length ? shown.map((l, i) => h(Text, { key: i, bold: l.bold, color: l.color, dimColor: l.dim, wrap: 'truncate' }, l.text || ' '))
-          : h(Text, { dimColor: true }, 'New chat. Messages go to the agent in the top right. A route can pick it for the first message.')),
+      h(Box, { flexDirection: 'column', height: chatHeight, width: panelW },
+        shown.length
+          ? shown.map((l, i) => {
+              const screenY = chatTopY + i;
+              const isThumb = i >= thumbTop && i < thumbTop + thumbSize;
+              return h(Box, { key: i, width: panelW, justifyContent: 'space-between' },
+                h(Box, { width: panelW - (hasScrollbar ? 2 : 0) }, renderStyledLine(l, selSpanFor(screenY, panelX, (l.text || '').length))),
+                hasScrollbar ? h(Text, { color: isThumb ? AGENT_COLOR[target.agent] : undefined, dimColor: !isThumb }, isThumb ? '┃' : '│') : null);
+            })
+          : h(Text, { dimColor: true }, 'New chat. Type a task below, or `/help` for slash commands.')),
+      suggestBar,
       promptBox,
-      h(Text, { dimColor: true, wrap: 'truncate' }, nextLine()),
+      h(Text, { color: toast ? 'green' : effScroll > 0 ? 'cyan' : undefined, dimColor: !toast && effScroll === 0, wrap: 'truncate' },
+        toast || (effScroll > 0 ? `↑ Scrolled up ${effScroll} lines · wheel / PgDn / End for latest  ·  ${nextLine()}` : nextLine())),
       h(Text, { dimColor: true, wrap: 'truncate' },
-        focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
-          : `Enter send · Shift+Enter newline · /resume all · Tab pickers · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'}`));
+        focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · type to filter · ←→ Enter Esc`
+          : `Enter send · Shift/Alt+Enter newline · Wheel/PgUp scroll · Drag/Ctrl+Y copy · /effort /model /help · Esc ${busy ? 'stop' : 'home'}`));
     const active = conv.current.turn ? conv.current.last?.agent : null;
     return h(Box, { paddingX: 1, width: columns },
       big && h(Hydra, { active: override.agent || route?.agent || active || target.agent, small: emblemW === SMALL_W }),
       panelChat);
   }
 
-  const LIST_H = 12; // rows of the session list; it scrolls with the selection
-  const top = Math.max(0, Math.min(sel - LIST_H + 1, recent.length - LIST_H));
+  const listH = Math.max(3, Math.min(12, rows - 16 - extraPrompt - menuBoxRows));
+  const top = Math.max(0, Math.min(sel - listH + 1, recent.length - listH));
+  const promptHomeStartY = 4 + menuBoxRows + suggestRows + 1;
+  visiblePromptLines.forEach((ln, i) => {
+    rowMap.set(promptHomeStartY + i, { text: ln.text || '', x: panelX + 4 });
+    promptRowMap.set(promptHomeStartY + i, { line: ln, x: panelX + 4 });
+  });
+  screenMapRef.current = { rows: rowMap, promptRows: promptRowMap };
+
   const panel = h(Box, { flexDirection: 'column', width: panelW },
     header,
     menu,
+    suggestBar,
     promptBox,
     h(Box, { flexDirection: 'column', marginTop: 1 },
       h(Text, { bold: true }, find === null ? 'Recent sessions  (/resume to see all)' : `All sessions${find ? ` matching "${find}"` : ''} (${recent.length})`),
       recent.length
-        ? recent.slice(top, top + LIST_H).map((s, j) => [s, top + j]).map(([s, i]) => h(Box, { key: `${s.provider}-${s.id}` },
+        ? recent.slice(top, top + listH).map((s, j) => [s, top + j]).map(([s, i]) => h(Box, { key: `${s.provider}-${s.id}` },
             h(Text, { inverse: focus === 'sessions' && i === sel },
               h(Text, { color: AGENT_COLOR[s.provider] }, s.provider.padEnd(7)),
-              `${(s.account || 'default').padEnd(10)} ${String(Math.round(s.pct)).padStart(3)}%  ${ago(s.mtimeMs).padStart(4)}  ${s.title.slice(0, Math.max(10, panelW - 32))}`)))
+              `${((s.account === 'default' ? 'main' : s.account) || 'main').padEnd(10)} ${String(Math.round(s.pct)).padStart(3)}%  ${ago(s.mtimeMs).padStart(4)}  ${s.title.slice(0, Math.max(10, panelW - 32))}`)))
         : h(Text, { dimColor: true }, find ? 'no match' : 'none yet')),
     h(Box, { flexDirection: 'column', marginTop: 1 }, h(Text, { bold: true }, 'Usage'), h(UsagePanel, { cfg })),
     h(Box, { marginTop: 1 },
-      h(Text, { dimColor: true },
-        focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Esc back'
-          : focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
-          : 'Enter start · Shift+Enter newline · Tab pickers · ↓ sessions · /resume all · Ctrl+R reset · Esc quit')));
+      h(Text, { color: toast ? 'green' : undefined, dimColor: !toast, wrap: 'truncate' },
+        toast || (focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Wheel/↑↓ browse · Esc back'
+          : focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · type to filter · ←→ Enter Esc`
+          : 'Enter start · Shift/Alt+Enter newline · Tab/click pickers · ↓ sessions · /effort /model /help · Esc quit'))));
   return h(Box, { paddingX: 1, width: columns },
     big && h(Hydra, { active: override.agent || route?.agent || null, small: emblemW === SMALL_W }),
     panel);
@@ -568,15 +1166,15 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
 // Full-screen home. Resolves with { kind, target, prompt?, session? } or null when the user quits.
 export async function runHome(props = {}) {
   let result = null;
-  const pullError = pullChats(); // chats from other machines
+  const pullError = pullChats();
   const tty = process.stdout.isTTY;
-  // Leave mouse reporting off so native terminal highlight/copy works; enable modifyOtherKeys for Shift/Alt+Enter.
-  if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[>4;1m');
+  // Alt-screen + button-motion SGR mouse (wheel scroll, click dropdowns, drag-to-copy) + Kitty CSI-u & modifyOtherKeys for Shift/Alt+Enter.
+  if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1002h\x1b[?1006h\x1b[>4;1m\x1b[>1u');
   const app = render(h(Home, { ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
   try {
     await app.waitUntilExit();
   } finally {
-    if (tty) process.stdout.write('\x1b[>4;0m\x1b[?1049l');
+    if (tty) process.stdout.write('\x1b[<u\x1b[>4;0m\x1b[?1002l\x1b[?1006l\x1b[?1049l');
   }
   if (pullError) console.error(pullError);
   pushChats(chatsDir(), { wait: true });

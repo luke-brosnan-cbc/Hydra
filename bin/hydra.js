@@ -2,12 +2,13 @@
 import { listSessions, findSession, searchSessions } from '../src/adapters.js';
 import { writeHandoff } from '../src/handoff.js';
 import { watchSessions } from '../src/watch.js';
-import { AGENTS, addProfile, loadConfig, setProjectProfile, listAccounts } from '../src/profiles.js';
+import { AGENTS, addProfile, loadConfig, setProjectProfile, listAccounts, refreshLiveModels, modelLabel } from '../src/profiles.js';
 import { syncSkills } from '../src/skills.js';
 import { runHook, hooksSnippet } from '../src/hooks.js';
 import { resolveTarget } from '../src/route.js';
 import { supervise, requestSwitch, HANDOFF_PROMPT } from '../src/launch.js';
 import { readUsage, loadOf } from '../src/usage.js';
+import { doctorReport } from '../src/chat.js';
 
 function parseFlags(args) {
   const flags = {};
@@ -44,6 +45,8 @@ function help() {
   hydra chats init <git url>             sync chats through that (private) repo, to continue them on another machine
   hydra chats                            saved chats, newest first
   hydra accounts                         usage per account
+  hydra models [--refresh]               list available models and efforts per agent
+  hydra doctor                           check installed CLIs, hooks, skills and accounts
   hydra status [--provider p] [--limit 10]
   hydra search <query> [--provider p]
   hydra handoff [sessionId] [--to agent] [--account a] [--launch]
@@ -118,6 +121,24 @@ async function main() {
         console.log(`${agent.padEnd(7)} ${account.padEnd(12)} load ${String(loadOf(u)).padStart(3)}%  ${windows}`);
       }
     }
+    return;
+  }
+
+  if (cmd === 'models') {
+    if (flags.refresh) await refreshLiveModels();
+    const cfg = loadConfig();
+    for (const agent of AGENTS) {
+      console.log(`\n${agent}  (efforts: ${cfg.agents[agent].efforts.join(', ')})`);
+      for (const m of cfg.agents[agent].models) {
+        const hint = modelLabel(agent, m, cfg);
+        console.log(`  ${m.padEnd(32)} ${hint}`);
+      }
+    }
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    console.log(doctorReport());
     return;
   }
 
