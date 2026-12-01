@@ -107,7 +107,7 @@ test('supervisor hands off from one agent to the next on hydra switch', async ()
   assert.match(fs.readFileSync(path.join(repo, 'codex-ran.txt'), 'utf8'), /HANDOFF\.md/);
   assert.equal(fs.readFileSync(path.join(repo, 'HANDOFF.md'), 'utf8'), 'from claude');
   assert.match(logs[0], /claude\/default → codex/);
-  assert.throws(() => requestSwitch({}, undefined), /Not running inside Hydra/);
+  assert.throws(() => requestSwitch({}, ''), /Not running inside Hydra/); // '' not undefined: the suite may itself run inside Hydra
   fs.rmSync(hydraHome, { recursive: true, force: true });
 });
 
@@ -333,7 +333,7 @@ test('a message that hits a usage limit is sent again on another account', async
   await tick();
   assert.equal(calls.length, 2);
   assert.notEqual(calls[0].account, calls[1].account);
-  assert.match(ui.lastFrame(), /out of usage: sending again/);
+  assert.match(ui.lastFrame(), /out of usage: handing this message/);
   assert.match(ui.lastFrame(), /hello/);
   ui.unmount();
 });
@@ -711,4 +711,51 @@ test('markdown tables are drawn with box lines and fit the width', async () => {
   assert.ok(lines[1].bold && /│ a +│ b +│/.test(lines[1].text), 'header row');
   assert.ok(!lines.some((l) => l.text.includes('---')), 'the separator row is not shown as text');
   assert.deepEqual(markdownLines('- **x**', 20).map((l) => l.text), ['• x']);
+});
+
+test('copy skips code borders and rejoins wrapped lines; LaTeX renders as Unicode', async () => {
+  const { selectionText, chatLines } = await import('../src/ui.js');
+  const { latexToText, matchSlashSuggestions, parseSlashCommand } = await import('../src/format.js');
+  const path = 'C:/Users/me/scratch/paper/Unexpected_Call.docx';
+  const lines = chatLines([{ kind: 'text', text: 'Run this:\n```powershell\nInvoke-Item "' + path + '"\n```\nlong prose line that wraps' }], 24);
+  const rows = new Map(lines.map((l, i) => [i + 1, { ...l, x: 1 }]));
+  const all = selectionText(rows, { x1: 1, y1: 1, x2: 99, y2: lines.length });
+  assert.equal(all, `Run this:\nInvoke-Item "${path}"\nlong prose line that wraps`);
+  assert.equal(latexToText(String.raw`\hat{\beta} = (X^\top X)^{-1}X^\top y`), 'β̂ = (Xᵀ X)⁻¹Xᵀ y');
+  assert.equal(latexToText(String.raw`\frac{a+b}{2} \le \sum_{i=1}^{n} \alpha_i`), '(a+b)/2 ≤ ∑ᵢ₌₁ⁿ αᵢ');
+  assert.equal(matchSlashSuggestions('/us')[0].cmd, '/usage');
+  assert.equal(parseSlashCommand('/limits').cmd, '/usage');
+});
+
+test('an agent you picked by hand that runs out hands the message to another agent', async () => {
+  const { EventEmitter } = await import('node:events');
+  const cfg = loadConfig(mkTmp());
+  cfg.routes = [];
+  const calls = [];
+  const run = (target, opts) => {
+    calls.push({ agent: target.agent, prompt: opts.prompt });
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    setTimeout(() => {
+      turn.emit('event', calls.length === 1 ? { error: 'quota exhausted' } : { text: 'took over' });
+      turn.emit('event', { done: true });
+    }, 5);
+    return turn;
+  };
+  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], run, noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 80));
+  await tick();
+  for (const ch of '/agent agy') ui.stdin.write(ch);
+  await tick();
+  ui.stdin.write('\r');
+  await tick();
+  for (const ch of 'do it') ui.stdin.write(ch);
+  await tick();
+  ui.stdin.write('\r');
+  for (let i = 0; i < 20 && calls.length < 2; i++) await tick();
+  await tick();
+  assert.equal(calls[0].agent, 'agy');
+  assert.notEqual(calls[1].agent, 'agy');
+  assert.match(calls[1].prompt, /do it$/);
+  assert.match(ui.lastFrame(), /took over/);
+  ui.unmount();
 });

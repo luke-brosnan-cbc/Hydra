@@ -40,22 +40,24 @@ Run `hydra` in a project folder.
 
 ## The chat
 
-The chat stays inside Hydra. Hydra runs each message through the agent's headless streaming mode (`claude -p`, `codex exec`, `agy --output-format stream-json --dangerously-skip-permissions`) and formats Markdown headings, code blocks, lists and tables in its own transcript.
+The chat stays inside Hydra. Hydra runs each message through the agent's headless streaming mode (`claude -p`, `codex exec`, `agy --output-format stream-json --dangerously-skip-permissions`) and formats Markdown headings, code blocks, lists and tables in its own transcript. It shows LaTeX math (`$...$`, `$$...$$`, `\(...\)`) as Unicode, so `\hat{\beta}` reads as `β̂` and `x^2` as `x²`.
 
+- Your messages have a shaded background, so you can tell them apart from the replies when you scroll back. The title takes the colours of the current provider (orange Claude, green OpenAI, blue Gemini), with the provider's mark next to it.
 - While an agent works, Hydra shows a pulsing symbol in that provider's style (`✻` for Claude, `◈` for Codex, `✦` for Gemini), with the active step, tool count and elapsed time.
 - Repetitive read and search tool bursts collapse automatically so they do not flood the window. Press Ctrl+T or run `/tools` to expand every tool call.
 - Scroll the chat with the mouse wheel, PgUp and PgDn, Alt+Up and Alt+Down, or Ctrl+Home and Ctrl+End. A scrollbar on the right shows your position.
-- Drag the mouse across any text in the chat or prompt box to highlight it and copy it to the clipboard. Hydra copies only the panel text, without box borders or the left emblem. You can also press Ctrl+Y to copy the last reply, run `/copy code` for the last code block, or press Alt+M to toggle raw terminal selection.
+- Drag the mouse across any text in the chat or prompt box to highlight it and copy it to the clipboard. Hydra copies the text without box borders, and it joins lines that only wrap on screen, so a long path or command in a code block copies as one line. If you turn the wheel during a drag, the highlight stays on the text. Turn the wheel over a long prompt to scroll the prompt box. You can also press Ctrl+Y to copy the last reply, run `/copy code` for the last code block, or press Alt+M to toggle raw terminal selection.
 - In the prompt box, Left, Right, Up and Down move across wrapped and multiline text. Up and Down at the top or bottom recall earlier messages in the chat.
 - With the same agent and model, Hydra resumes the native session. On Claude or Codex, an account change copies the session file so history and prompt cache carry over.
 - When the agent changes, the new agent gets the handover note, the last 3 exchanges, and the git state.
+- If an agent or account runs out of usage during a reply, Hydra sends the same message to the next account. If that agent has no account left, Hydra sends the message to another agent, even if you picked the first agent by hand. The new agent gets the chat, the tool calls the first agent ran, and the git state. You do not type the prompt again. Set `HYDRA_FAILOVER=off` to stop this.
 - Once a chat passes 12k characters, Hydra updates the handover note in the background after each reply. It uses Claude Haiku first and falls back to an extractive summary if Claude is unavailable. Press Ctrl+O or run `/note` to inspect it.
 - When context passes 70% (set `HYDRA_THRESHOLD` to change it), the next message starts a fresh session with the handover note. Run `/compact` to do this at any time.
 - Esc stops a running reply. When idle, Esc returns to the home screen. Ctrl+C copies a highlighted selection, or quits when there is no selection.
 
 ## Slash commands
 
-Type `/` (or `\` before a command name) and press Tab to complete:
+Type `/` (or `\` before a command name) and press Tab to complete. If you press Enter on a partial name such as `/re`, Hydra runs the top suggestion:
 
 | Command | Action |
 |---|---|
@@ -68,7 +70,8 @@ Type `/` (or `\` before a command name) and press Tab to complete:
 | `/copy [code\|all\|prompt]` | Copy the last reply, last code block, full chat or current prompt. |
 | `/resume [words]` | Filter and open saved Hydra chats and native sessions. |
 | `/new` or `/clear` | Start a new empty chat. |
-| `/status` or `/usage` | Show active target, context use, token cache hit rate and account loads. |
+| `/status` | Show active target, context use, token cache hit rate and account loads. |
+| `/usage` or `/limits` | Show usage bars and reset times for every agent and account. |
 | `/diff` or `/git` | Show `git status` and `git diff --stat` inline without spending tokens. |
 | `/note [refresh]` | Show or rebuild the rolling handover note. |
 | `/tools` | Toggle collapsed vs full tool logs (also Ctrl+T). |
