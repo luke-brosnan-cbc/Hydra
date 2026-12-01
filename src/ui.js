@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout } from 'ink';
 import { AGENTS, loadConfig, listAccounts, findBoundProfile } from './profiles.js';
@@ -68,7 +69,7 @@ function Logo() {
 const THEME = { claude: '#d97757', codex: '#e5e7eb', agy: '#4285f4' };
 const EMBLEM_W = EMBLEM.none[0].length;
 const SMALL_W = EMBLEM_SMALL.none[0].length;
-const PANEL_MIN = 56; // narrowest useful panel beside the emblem
+const SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 
 // The hydra emblem rises row by row on opening, then stays. With no agent chosen it shimmers in the Hydra
 // gradient. With an agent chosen (route or manual pick) it takes that agent's colour and chest logo.
@@ -96,7 +97,7 @@ export function Hydra({ active, small = false }) {
   });
   const word = 'H  Y  D  R  A';
   lines.push(h(Text, { key: 'w', bold: true, color: active ? THEME[active] : GRADIENT[t % GRADIENT.length] }, `${' '.repeat(Math.max(0, (art[0].length - word.length) >> 1))}${word}`));
-  return h(Box, { flexDirection: 'column', marginRight: 2, flexShrink: 0 }, lines);
+  return h(Box, { flexDirection: 'column', flexShrink: 0 }, lines);
 }
 
 function Bar({ pct, width = 10 }) {
@@ -125,29 +126,147 @@ function UsagePanel({ cfg }) {
   return h(Box, { flexDirection: 'column' }, rows);
 }
 
+// Word wrap to width w: break at the last space that fits, hard-cut only a word longer than a line.
+export function wrapText(text, w) {
+  const out = [];
+  for (const raw of text.split('\n')) {
+    let s = raw;
+    while (s.length > w) {
+      const cut = s.lastIndexOf(' ', w);
+      out.push(s.slice(0, cut > 0 ? cut : w));
+      s = s.slice(cut > 0 ? cut + 1 : w);
+    }
+    out.push(s);
+  }
+  return out;
+}
+
+export const CURSOR = '▏';
+// Most terminals send plain \r for Shift+Enter. These do arrive as a newline: Alt+Enter (ESC \r, which Ink
+// passes on as input '\r'), Ctrl+J ('\n'), and Shift+Enter under modifyOtherKeys (CSI 27;2;13~) or kitty (CSI 13;2u).
+export const isNewline = (input, key) => !key.return && /^[\r\n]$|\[27;2;13~|\[13;2u/.test(input);
+
+// Prompt editing at the cursor. Returns the new { text, cur }, or null for a key it does not handle.
+export function editPrompt({ text, cur }, input, key) {
+  if (key.leftArrow) return { text, cur: Math.max(0, cur - 1) };
+  if (key.rightArrow) return { text, cur: Math.min(text.length, cur + 1) };
+  if (key.ctrl && input === 'a') return { text, cur: 0 };
+  if (key.ctrl && input === 'e') return { text, cur: text.length };
+  if (key.ctrl && input === 'u') return { text: '', cur: 0 };
+  // Backspace arrives as 'delete' (\x7f) on most terminals, so both erase before the cursor.
+  if (key.backspace || key.delete) return cur ? { text: text.slice(0, cur - 1) + text.slice(cur), cur: cur - 1 } : { text, cur };
+  if (isNewline(input, key)) return { text: `${text.slice(0, cur)}\n${text.slice(cur)}`, cur: cur + 1 };
+  if (input && !key.ctrl && !key.meta) {
+    // Fast typing, a held key or a paste arrives as one chunk: apply each character, so a run of
+    // Backspaces (\x7f\x7f) erases instead of going in as invisible text.
+    let s = { text, cur };
+    for (const ch of input.replace(/\r\n?/g, '\n')) {
+      if (ch === '\x7f' || ch === '\b') s = s.cur ? { text: s.text.slice(0, s.cur - 1) + s.text.slice(s.cur), cur: s.cur - 1 } : s;
+      else if (ch >= ' ' || ch === '\n' || ch === '\t') s = { text: s.text.slice(0, s.cur) + ch + s.text.slice(s.cur), cur: s.cur + ch.length };
+    }
+    return s;
+  }
+  return null;
+}
+
+// shortcut: inline **bold**/__bold__ markers are dropped, not drawn bold; lines carry one style each.
+const inline = (s) => s.replace(/\*\*(.+?)\*\*|__(.+?)__/g, '$1$2');
+const ROW = /^\s*\|.*\|\s*$/;
+const RULE = /^\s*\|[\s:|-]+\|\s*$/;
+
+// A markdown table drawn with box lines. Columns shrink (widest first) and cells wrap to fit the width.
+function tableLines(block, width) {
+  const hasHeader = block.length > 1 && RULE.test(block[1]);
+  const rows = block.filter((l) => !RULE.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => inline(c.trim())));
+  const n = Math.max(...rows.map((r) => r.length));
+  const w = Array.from({ length: n }, (_, j) => Math.max(1, ...rows.map((r) => (r[j] || '').length)));
+  while (w.reduce((a, b) => a + b, 0) + 3 * n + 1 > width && Math.max(...w) > 3) w[w.indexOf(Math.max(...w))]--;
+  const rule = (l, m, r) => ({ text: l + w.map((x) => '─'.repeat(x + 2)).join(m) + r, dim: true });
+  const out = [rule('┌', '┬', '┐')];
+  rows.forEach((r, ri) => {
+    const cells = w.map((x, j) => wrapText(r[j] || '', x));
+    const head = hasHeader && ri === 0;
+    for (let k = 0; k < Math.max(...cells.map((c) => c.length)); k++) {
+      out.push({ text: `│${cells.map((c, j) => ` ${(c[k] || '').padEnd(w[j])} `).join('│')}│`, bold: head });
+    }
+    if (head) out.push(rule('├', '┼', '┤'));
+  });
+  out.push(rule('└', '┴', '┘'));
+  return out;
+}
+
+// Markdown for the terminal: tables, headings, bullets and numbered lists with hanging indents, code blocks, rules.
+export function markdownLines(text, width) {
+  const out = [];
+  const lines = text.split('\n');
+  let code = false;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    if (/^\s*```/.test(raw)) { code = !code; continue; }
+    if (code) { for (const l of wrapText(raw, Math.max(10, width - 2))) out.push({ text: `  ${l}`, color: 'gray' }); continue; }
+    if (ROW.test(raw)) {
+      const block = [];
+      while (i < lines.length && ROW.test(lines[i])) block.push(lines[i++]);
+      i--;
+      out.push(...tableLines(block, width));
+      continue;
+    }
+    const head = /^#{1,6}\s+(.*)/.exec(raw);
+    if (head) { for (const l of wrapText(inline(head[1]), width)) out.push({ text: l, bold: true }); continue; }
+    if (/^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(raw)) { out.push({ text: '─'.repeat(Math.min(width, 40)), dim: true }); continue; }
+    const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)/.exec(raw);
+    if (item) {
+      const lead = item[1] + (/\d/.test(item[2]) ? `${item[2]} ` : '• ');
+      wrapText(inline(item[3]), Math.max(10, width - lead.length)).forEach((l, j) => out.push({ text: (j ? ' '.repeat(lead.length) : lead) + l }));
+      continue;
+    }
+    for (const l of wrapText(inline(raw), width)) out.push({ text: l });
+  }
+  return out;
+}
+
+// Sets the system clipboard. Falls back to OSC 52, which asks the terminal to set it.
+export function copyText(text) {
+  const [cmd, args, input] = process.platform === 'win32' ? ['clip.exe', [], Buffer.from(text, 'utf16le')]
+    : process.platform === 'darwin' ? ['pbcopy', [], text] : ['xclip', ['-selection', 'clipboard'], text];
+  const r = spawnSync(cmd, args, { input });
+  if (!r.error && r.status === 0) return;
+  process.stdout.write(`\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`);
+}
+
 // Transcript entries -> screen lines cut to the panel width, so the line count is exact.
 export function chatLines(entries, width) {
   const out = [];
   const wrap = (text, style, indent = '') => {
-    const w = Math.max(10, width - indent.length);
-    for (const raw of text.split('\n')) {
-      let s = raw;
-      do {
-        out.push({ text: indent + s.slice(0, w), ...style });
-        s = s.slice(w);
-      } while (s.length);
-    }
+    for (const line of wrapText(text, Math.max(10, width - indent.length))) out.push({ text: indent + line, ...style });
   };
-  for (const e of entries) {
+  // Text the agent wrote before a later tool call in the same turn is a step ("I'll check the tests"), shown dim
+  // and indented with the tools. The text after its last tool is the answer, shown plain.
+  const step = new Set();
+  let toolAfter = false;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const k = entries[i].kind;
+    if (k === 'user' || k === 'turn') toolAfter = false;
+    else if (k === 'tool') toolAfter = true;
+    else if (k === 'text' && toolAfter) step.add(i);
+  }
+  entries.forEach((e, i) => {
+    const prev = entries[i - 1];
     if (e.kind === 'user') {
       out.push({ text: '' });
       wrap(`❯ ${e.text}`, { bold: true });
     } else if (e.kind === 'turn') wrap(e.text, { color: AGENT_COLOR[e.agent], dim: true });
-    else if (e.kind === 'text') wrap(e.text.replace(/^\n+|\n+$/g, ''), {});
-    else if (e.kind === 'tool') wrap(`⏺ ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { dim: true }, '  ');
+    else if (e.kind === 'text') {
+      const isStep = step.has(i);
+      if (!isStep && prev?.kind === 'tool') out.push({ text: '' });
+      const indent = isStep ? '  ' : '';
+      for (const l of markdownLines(e.text.replace(/^\n+|\n+$/g, ''), Math.max(10, width - indent.length))) {
+        out.push({ ...l, ...(isStep ? { dim: true } : {}), text: indent + l.text });
+      }
+    } else if (e.kind === 'tool') wrap(`⏺ ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { color: 'cyan', dim: true }, '  ');
     else if (e.kind === 'error') wrap(e.text, { color: 'red' });
     else wrap(e.text, { color: 'yellow' });
-  }
+  });
   return out;
 }
 
@@ -170,13 +289,11 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     return () => stdout.off('resize', onResize);
   }, [stdout]);
   const columns = stdout?.columns || 100;
-  // The full hydra needs room. Short or narrow terminals get the small wordmark.
-  // The emblem sits left of the panel when there is room. Otherwise the small wordmark goes on top.
-  // Large emblem in a wide terminal, small one in a narrower one (an editor panel), wordmark below that.
-  const emblemW = columns >= EMBLEM_W + 2 + PANEL_MIN + 8 ? EMBLEM_W : columns >= SMALL_W + 2 + PANEL_MIN ? SMALL_W : 0;
-  const big = emblemW > 0;
-  const menuTop = (big ? 3 : LOGO.length) + 3; // first menu item row, below the menu's top border and help line
-  const [prompt, setPrompt] = useState('');
+  const rows = stdout?.rows || 30;
+  const menuTop = 6; // first menu item row: header (3 rows), the menu's top border and help line
+  const [ed, setEd] = useState({ text: '', cur: 0 });
+  const prompt = ed.text;
+  const clearPrompt = () => setEd({ text: '', cur: 0 });
   const [override, setOverride] = useState({});
   const [focus, setFocus] = useState('prompt'); // prompt | chips | menu | sessions
   const [chip, setChip] = useState(0);
@@ -188,6 +305,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const [chatOn, setChatOn] = useState(false);
   const [, bump] = useState(0);
   const [scroll, setScroll] = useState(0);
+  const maxScroll = useRef(0);
+  const scrollBy = (n) => setScroll((v) => Math.max(0, Math.min(maxScroll.current, v + n)));
   const conv = useRef({ id: null, entries: [], session: null, last: null, fresh: false, turn: null, note: '', noteUpTo: 0 });
   const rerender = () => bump((n) => n + 1);
   const full = useRef({}); // accounts that just hit their limit: { 'claude/work': epoch ms }
@@ -237,7 +356,13 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const autoAccount = (t) => override.account === undefined && !findBoundProfile(cfg, t.agent, cwd) && cfg.defaults.account === 'auto';
   const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined } = {}) => {
     const c = conv.current;
-    if (c.turn) return;
+    if (c.turn) {
+      // Sent while the agent works: queue it and send it when this turn ends.
+      (c.queue ||= []).push({ text, go: () => send(text, base, { auto, agentPinned }) });
+      c.entries.push({ kind: 'notice', text: `queued, sends when this reply ends: ${text}` });
+      clearPrompt();
+      return rerender();
+    }
     const t = nextTarget(base, { last: c.last, auto, agentPinned, full: full.current, cfg });
     if (retry && full.current[`${t.agent}/${t.account}`]) {
       c.entries.push({ kind: 'error', text: 'Every account is out of usage. Pick an agent or account by hand, or wait for a reset.' });
@@ -259,8 +384,10 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     c.entries.push({ kind: 'turn', agent: t.agent, text: [t.agent, t.account, t.model, t.effort].filter(Boolean).join(' · ') });
     if (!same) c.session = null;
     c.fresh = false;
+    c.startedAt = Date.now();
+    c.running = t; // c.last is still the previous turn's target until this one ends
     setScroll(0);
-    setPrompt('');
+    clearPrompt();
     const signalFile = signalPath();
     const turn = run(t, { prompt: same ? ask : handoffPrompt({ ...c, entries: prior }, ask, { cwd }), resume: same ? c.session : null, cwd, cfg, signalFile });
     c.turn = turn;
@@ -315,6 +442,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       }
       refreshNote();
       save();
+      if (!req && c.queue?.length) setTimeout(c.queue.shift().go, 0);
       rerender();
     };
     turn.on('exit', end);
@@ -348,6 +476,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
 
   useInput((input, key) => {
     for (const m of parseMouse(input)) {
+      // SGR wheel: 64 up, 65 down. Mouse reporting is on (for the pickers), so the terminal no longer scrolls itself.
+      if (chatOn && (m.button === 64 || m.button === 65)) scrollBy(m.button === 64 ? 3 : -3);
       if (!m.press || m.button !== 0) continue;
       const hit = m.y === 1 ? spans.findIndex(([a, b]) => m.x >= a && m.x <= b) : -1;
       if (hit >= 0) {
@@ -356,17 +486,24 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
         setFocus('menu');
       } else if (focus === 'menu' && m.y >= menuTop && m.y < menuTop + options(CHIPS[chip]).length) {
         choose(CHIPS[chip], options(CHIPS[chip])[m.y - menuTop]);
-      }
+      } else setFocus('prompt'); // a click anywhere else goes back to typing
     }
     if (parseMouse(input).length) return;
 
     if (key.ctrl && input === 'c') return finish(null);
+    // Typing while the pickers or the session list have focus goes to the prompt, so keys are never lost.
+    const typeIntoPrompt = () => {
+      if (!editPrompt(ed, input, key)) return;
+      setFocus('prompt');
+      setEd((s) => editPrompt(s, input, key) || s);
+    };
     if (focus === 'menu') {
       const opts = options(CHIPS[chip]);
       if (key.escape) setFocus('chips');
       else if (key.upArrow) setMenuIdx((i) => (i + opts.length - 1) % opts.length);
       else if (key.downArrow) setMenuIdx((i) => (i + 1) % opts.length);
       else if (key.return) choose(CHIPS[chip], opts[menuIdx]);
+      else typeIntoPrompt();
       return;
     }
     if (focus === 'chips') {
@@ -376,7 +513,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       else if (key.return || key.downArrow) {
         setMenuIdx(0);
         setFocus('menu');
-      }
+      } else typeIntoPrompt();
       return;
     }
     if (focus === 'sessions') {
@@ -399,25 +536,33 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
         setOverride({ agent: s.provider, account });
         openChat(fromSession(s), s.id, { agent: s.provider, account });
       } else if (input === 'h' && s) openChat(fromSession(s)); // hand off: the chosen agent gets the conversation
+      else typeIntoPrompt();
       return;
     }
     // prompt
     const c = conv.current;
     if (chatOn) {
       if (key.escape) {
-        if (c.turn) c.turn.stop();
-        else setChatOn(false);
+        if (c.turn) {
+          // Stop also cancels queued messages: put them back in the prompt rather than lose them.
+          const queued = (c.queue || []).map((q) => q.text);
+          c.queue = [];
+          if (queued.length) setEd((s) => { const text = [...queued, s.text].filter(Boolean).join('\n'); return { text, cur: text.length }; });
+          c.turn.stop();
+        } else setChatOn(false);
         return;
       }
-      if (key.pageUp) return setScroll((v) => v + 10);
-      if (key.pageDown) return setScroll((v) => Math.max(0, v - 10));
+      // Up/Down scroll the chat. Some terminals also send the mouse wheel as Up/Down.
+      if (key.upArrow) return scrollBy(3);
+      if (key.downArrow) return scrollBy(-3);
+      if (key.pageUp) return scrollBy(10);
+      if (key.pageDown) return scrollBy(-10);
     } else {
       if (key.escape) return finish(null);
       if (key.downArrow && recent.length) return setFocus('sessions');
     }
     if (key.tab) return setFocus('chips');
     if (key.ctrl && input === 'r') return setOverride({});
-    if (key.ctrl && input === 'u') return setPrompt('');
     if (chatOn && key.ctrl && input === 'o') {
       // Show the handover note the next agent would get.
       c.entries.push({ kind: 'notice', text: c.note ? `Handover note:\n${c.note}` : 'No handover note yet. It starts once the chat is too long to hand over whole.' });
@@ -425,10 +570,20 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       return rerender();
     }
     if (key.return) {
+      // \ then Enter: a newline, as in Claude Code.
+      if (ed.text[ed.cur - 1] === '\\') return setEd({ text: `${ed.text.slice(0, ed.cur - 1)}\n${ed.text.slice(ed.cur)}`, cur: ed.cur });
+      // /copy: the agent's last reply to the clipboard, as the markdown it wrote.
+      if (prompt.trim() === '/copy') {
+        const reply = [...c.entries].reverse().find((e) => e.kind === 'text');
+        if (reply) copyText(reply.text.trim());
+        c.entries.push({ kind: 'notice', text: reply ? `copied the last reply (${reply.text.trim().length} characters)` : 'nothing to copy yet' });
+        clearPrompt();
+        return rerender();
+      }
       // /resume [words]: go home and list every matching chat and session, from all agents, accounts and machines.
       const m = /^\/resume(?:\s+(.*))?$/.exec(prompt.trim());
       if (m && !c.turn) {
-        setPrompt('');
+        clearPrompt();
         setChatOn(false);
         setFind(m[1] || '');
         setSel(0);
@@ -438,8 +593,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       if (prompt.trim()) send(prompt.trim());
       return;
     }
-    if (key.backspace || key.delete) return setPrompt((p) => p.slice(0, -1));
-    if (input && !key.ctrl && !key.meta) setPrompt((p) => p + input);
+    // Keys arrive faster than renders (a paste, fast typing), so edit from the latest state.
+    if (editPrompt(ed, input, key)) setEd((s) => editPrompt(s, input, key) || s);
   });
 
   const chipBar = h(Box, null, labels.map((l, i) => {
@@ -454,7 +609,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     h(Text, { dimColor: true }, CHIP_HELP[CHIPS[chip]]),
     options(CHIPS[chip]).map((o, i) => h(Text, { key: String(o), inverse: i === menuIdx }, ` ${show(CHIPS[chip], o)} `)));
 
-  const panelW = columns - 2 - (big ? emblemW + 2 : 0);
+  const panelW = columns - 2;
   // What Enter will do: the same choice send() makes, without side effects.
   const nextLine = () => {
     const c = conv.current;
@@ -466,46 +621,70 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
     return `Next: ${t.agent} · ${t.account} · ${how}`;
   };
   const busy = Boolean(conv.current.turn);
-  const promptBox = h(Box, { borderStyle: 'round', borderColor: focus === 'prompt' ? AGENT_COLOR[target.agent] : 'gray', paddingX: 1, marginTop: 1 },
-    h(Text, { color: AGENT_COLOR[target.agent] }, '❯ '),
-    prompt ? h(Text, null, prompt) : h(Text, { dimColor: true }, chatOn ? (busy ? `${conv.current.last?.agent || target.agent} is working… Esc stops it` : 'Message') : 'Describe a task, or press Enter to start empty'),
-    focus === 'prompt' && h(Text, { inverse: true }, ' '));
-  const header = h(Box, { justifyContent: 'space-between' },
-    big ? h(Box) : h(Logo),
+  // Redraw the spinner while the agent works, from the moment the message is sent.
+  useEffect(() => {
+    if (!busy) return undefined;
+    const id = setInterval(rerender, 100);
+    return () => clearInterval(id);
+  }, [busy]);
+  const color = AGENT_COLOR[target.agent];
+  // The prompt as screen lines, wrapped by words, with a bar for the cursor so it sits where you type.
+  const placeholder = chatOn ? (busy ? 'Type the next message. Esc stops the agent' : 'Message') : 'Describe a task, or press Enter to start empty';
+  const shownText = focus === 'prompt' ? `${prompt.slice(0, ed.cur)}${CURSOR}${prompt.slice(ed.cur)}` : prompt;
+  const promptRows = wrapText(shownText, Math.max(10, panelW - 6));
+  const promptBox = h(Box, { flexDirection: 'column', borderStyle: 'round', borderColor: focus === 'prompt' ? color : 'gray', paddingX: 1, marginTop: 1 },
+    promptRows.map((row, i) => h(Text, { key: i, wrap: 'truncate' },
+      h(Text, { color }, i ? '  ' : '❯ '),
+      ...row.split(CURSOR).flatMap((part, j) => (j ? [h(Text, { key: `c${j}`, color }, CURSOR), part] : [part])),
+      !prompt && i === 0 && h(Text, { dimColor: true }, placeholder))));
+  // The wordmark only where it fits beside the pickers; squeezed, it wraps and pushes everything down.
+  const header = (logo = true) => h(Box, { justifyContent: 'space-between' },
+    logo && spans[0][0] > LOGO[0].length + 3 ? h(Logo) : h(Box),
     h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
       chipBar,
       h(Text, { dimColor: true }, route ? `set by route: ${route.name}` : Object.keys(override).length ? 'set by you' : last ? 'kept from this chat' : 'from ~/.hydra/config.json'),
-      h(Text, { dimColor: true }, cwd)));
+      h(Text, { dimColor: true, wrap: 'truncate-start' }, cwd)));
+  const menuH = focus === 'menu' ? options(CHIPS[chip]).length + 3 : 0;
 
   if (chatOn) {
-    // Header 3 rows, prompt box 4, next line 1, footer 2, plus 1 spare. The transcript gets the rest.
-    const menuH = focus === 'menu' ? options(CHIPS[chip]).length + 3 : 0;
-    const height = Math.max(3, (stdout?.rows || 30) - 11 - menuH);
-    const lines = chatLines(conv.current.entries, panelW);
-    const end = Math.max(0, lines.length - scroll);
+    // Fixed rows: header 3, prompt box 3 + its lines, next line 1, footer 1, plus 1 spare so the frame
+    // never fills the screen (a full frame makes the terminal scroll and the top goes off screen).
+    const height = Math.max(3, rows - 9 - promptRows.length - menuH);
+    // The chat opens with the emblem in the middle, like a title. It scrolls away as the chat grows.
+    const art = panelW >= SMALL_W && height >= EMBLEM_SMALL.none.length + 2 ? EMBLEM_SMALL[target.agent] || EMBLEM_SMALL.none : null;
+    const pad = (w) => ' '.repeat(Math.max(0, (panelW - w) >> 1));
+    const intro = art ? [...art.map((text) => ({ text: pad(art[0].length) + text, color: THEME[target.agent] })), { text: pad(13) + 'H  Y  D  R  A', color: THEME[target.agent], bold: true }] : [];
+    const c = conv.current;
+    const lines = [...intro, ...chatLines(c.entries, panelW)];
+    if (!c.entries.length) lines.push({ text: '' }, { text: 'New chat. Messages go to the agent in the top right. A route can pick it for the first message.', dim: true });
+    if (busy) lines.push({ text: `${SPIN[Math.floor(Date.now() / 100) % SPIN.length]} ${c.running?.agent || target.agent} is working · ${Math.round((Date.now() - (c.startedAt || Date.now())) / 1000)}s · Esc stops it`, color });
+    maxScroll.current = Math.max(0, lines.length - height);
+    const off = Math.min(scroll, maxScroll.current);
+    const end = lines.length - off;
     const shown = lines.slice(Math.max(0, end - height), end);
-    const panelChat = h(Box, { flexDirection: 'column', width: panelW },
-      header,
+    return h(Box, { flexDirection: 'column', paddingX: 1, width: columns },
+      header(),
       menu,
-      h(Box, { flexDirection: 'column', height, marginTop: 0 },
-        shown.length ? shown.map((l, i) => h(Text, { key: i, bold: l.bold, color: l.color, dimColor: l.dim, wrap: 'truncate' }, l.text || ' '))
-          : h(Text, { dimColor: true }, 'New chat. Messages go to the agent in the top right. A route can pick it for the first message.')),
+      h(Box, { flexDirection: 'column', height, justifyContent: 'flex-end' },
+        shown.map((l, i) => h(Text, { key: i, bold: l.bold, color: l.color, dimColor: l.dim, wrap: 'truncate' }, l.text || ' '))),
       promptBox,
-      h(Text, { dimColor: true, wrap: 'truncate' }, nextLine()),
+      h(Text, { dimColor: true, wrap: 'truncate' }, off ? `↑ ${off} lines up · PgDn or the wheel to go back down` : nextLine()),
       h(Text, { dimColor: true, wrap: 'truncate' },
         focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
-          : `Enter send · /resume all chats · Tab pickers · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
-    const active = conv.current.turn ? conv.current.last?.agent : null;
-    return h(Box, { paddingX: 1, width: columns },
-      big && h(Hydra, { active: override.agent || route?.agent || active || target.agent, small: emblemW === SMALL_W }),
-      panelChat);
+          : `Enter send · Alt+Enter new line · Shift+drag select · /copy last reply · wheel scroll · Tab pickers · /resume · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
   }
 
-  const LIST_H = 12; // rows of the session list; it scrolls with the selection
+  const usageRows = AGENTS.reduce((n, a) => n + listAccounts(a, cfg).length, 0);
+  const LIST_H = Math.max(3, Math.min(12, rows - 17 - promptRows.length - usageRows - menuH)); // session list rows; it scrolls with the selection
   const top = Math.max(0, Math.min(sel - LIST_H + 1, recent.length - LIST_H));
+  // Rows left for the emblem above the prompt: header 3, prompt 4+, sessions 2+list, usage 2+rows, footer 2, spare 1.
+  const room = rows - 14 - promptRows.length - Math.min(LIST_H, Math.max(1, recent.length)) - usageRows - menuH;
+  const small = !(room >= EMBLEM.none.length + 1 && panelW >= EMBLEM_W);
+  const emblem = (room >= EMBLEM_SMALL.none.length + 1 && panelW >= SMALL_W) && h(Box, { justifyContent: 'center' }, h(Hydra, { active: override.agent || route?.agent || null, small }));
   const panel = h(Box, { flexDirection: 'column', width: panelW },
-    header,
+    header(!emblem),
     menu,
+    emblem,
     promptBox,
     h(Box, { flexDirection: 'column', marginTop: 1 },
       h(Text, { bold: true }, find === null ? 'Recent sessions  (/resume to see all)' : `All sessions${find ? ` matching "${find}"` : ''} (${recent.length})`),
@@ -521,9 +700,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
         focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Esc back'
           : focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
           : 'Enter start · Tab or click the pickers top right to choose who answers · ↓ sessions · /resume all · Ctrl+R reset · Esc quit')));
-  return h(Box, { paddingX: 1, width: columns },
-    big && h(Hydra, { active: override.agent || route?.agent || null, small: emblemW === SMALL_W }),
-    panel);
+  return h(Box, { paddingX: 1, width: columns }, panel);
 }
 
 // Full-screen home. Resolves with { kind, target, prompt?, session? } or null when the user quits.
@@ -531,12 +708,13 @@ export async function runHome(props = {}) {
   let result = null;
   const pullError = pullChats(); // chats from other machines
   const tty = process.stdout.isTTY;
-  if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1000h\x1b[?1006h');
+  // \x1b[>4;1m: modifyOtherKeys, so terminals that support it send Shift+Enter apart from Enter.
+  if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1000h\x1b[?1006h\x1b[>4;1m');
   const app = render(h(Home, { ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
   try {
     await app.waitUntilExit();
   } finally {
-    if (tty) process.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?1049l');
+    if (tty) process.stdout.write('\x1b[>4m\x1b[?1000l\x1b[?1006l\x1b[?1049l');
   }
   if (pullError) console.error(pullError);
   pushChats(chatsDir(), { wait: true });
