@@ -64,7 +64,9 @@ The chat stays inside Hydra. Hydra runs each message through the agent's headles
 
 ## Slash commands
 
-Type `/` (or `\` before a command name) and press Tab to complete. If you press Enter on a partial name such as `/re`, Hydra runs the top suggestion:
+A prompt that starts with `/` is a command, not chat. Type `/` to open the command list. Type more letters to filter it. The most likely command is at the top. Use the Up and Down arrows to choose a command, then press Enter to run it. Tab completes the name. Esc closes the list.
+
+If you type only `/` and press Enter, Hydra runs the last command you used. If the command name is not known, Hydra does not send the text. To send chat that starts with `/`, such as a path, put a space before it. You can also type `\` before a command name.
 
 | Command | Action |
 |---|---|

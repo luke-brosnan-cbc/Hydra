@@ -837,3 +837,47 @@ test('usage forecast: when a window fills at its average rate, and auto skips an
   usage.default.windows[0] = { label: '5h', usedPct: 88, resetsAt: soon + 9000 }; // fills in ~20 min
   assert.equal(pickAccount('claude', { cfg, usageOf: (a) => usage[a] }), 'work');
 });
+
+test('a prompt starting with / is a command: arrows choose, Enter runs, bare / reruns the last one', async () => {
+  const { matchSlashSuggestions } = await import('../src/format.js');
+  assert.equal(matchSlashSuggestions('/', ['/usage', '/diff'])[0].cmd, '/usage');
+  assert.equal(matchSlashSuggestions('/', ['/usage', '/diff'])[1].cmd, '/diff');
+  assert.equal(matchSlashSuggestions('/lim')[0].cmd, '/usage');
+  assert.equal(matchSlashSuggestions('/n', ['/note'])[0].cmd, '/note');
+  assert.equal(matchSlashSuggestions('/', []).length, 20);
+
+  const hydraHome = mkTmp();
+  const cfg = loadConfig(hydraHome);
+  fs.rmSync(path.join(process.env.HYDRA_HOME, 'recent-commands.json'), { force: true }); // other tests run commands too
+  const sent = [];
+  const run = (target, opts) => (sent.push(opts.prompt), null);
+  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], run, noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 60));
+  const type = async (s) => { for (const ch of s) { ui.stdin.write(ch); await tick(); } };
+  await tick();
+  await type('/');
+  assert.match(ui.lastFrame(), /› \/effort/);
+  ui.stdin.write('\x1b[B');
+  await tick();
+  assert.match(ui.lastFrame(), /› \/model/);
+  ui.stdin.write('\x1b[A');
+  await tick();
+  ui.stdin.write('\x1b[A'); // wraps to the bottom
+  await tick();
+  assert.match(ui.lastFrame(), /› \/quit/);
+  ui.stdin.write('\x7f');
+  await tick();
+  await type('/too');
+  ui.stdin.write('\r');
+  await tick();
+  await type('/');
+  assert.match(ui.lastFrame(), /› \/tools .*\(last used\)/);
+  ui.stdin.write('\x7f');
+  await tick();
+  await type('/zzz');
+  ui.stdin.write('\r');
+  await tick();
+  assert.match(ui.lastFrame(), /Unknown command \/zzz/);
+  assert.deepEqual(sent, []);
+  ui.unmount();
+});

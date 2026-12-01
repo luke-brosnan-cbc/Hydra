@@ -1,8 +1,9 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout, useStdin } from 'ink';
-import { AGENTS, loadConfig, listAccounts, findBoundProfile, modelLabel, refreshLiveModels } from './profiles.js';
+import { AGENTS, getHydraHome, loadConfig, listAccounts, findBoundProfile, modelLabel, refreshLiveModels } from './profiles.js';
 import { runTurn, handoffPrompt, transcriptText, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError, gitState, doctorReport } from './chat.js';
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
@@ -348,6 +349,9 @@ export function normSelection(sel) {
   return { ...sel, x1: x2, y1: y2, x2: x1, y2: y1 };
 }
 
+const SLASH_ROWS = 6;
+const recentCmdsFile = () => path.join(getHydraHome(), 'recent-commands.json');
+
 export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir() }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
@@ -395,6 +399,10 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const [verboseTools, setVerboseTools] = useState(false);
   const [mouseOn, setMouseOn] = useState(true);
   const [dismissed, setDismissed] = useState(null);
+  const [slashPick, setSlashPick] = useState({ prompt: null, i: 0 }); // arrow-key choice in the / list
+  const [recentCmds, setRecentCmds] = useState(() => {
+    try { return JSON.parse(fs.readFileSync(recentCmdsFile(), 'utf8')); } catch { return []; }
+  });
   const [toast, setToast] = useState('');
   const [selection, setSelection] = useState(null);
   const [, bump] = useState(0);
@@ -688,6 +696,9 @@ ${note}` : ran.length ? `${text}
     const c = conv.current;
     const prevPrompt = prompt;
     setPrompt('');
+    const recentNext = [cmd, ...recentCmds.filter((x) => x !== cmd)];
+    setRecentCmds(recentNext);
+    try { fs.writeFileSync(recentCmdsFile(), JSON.stringify(recentNext)); } catch {}
     if (cmd === '/quit') return finish(null);
     if (cmd === '/resume') {
       setChatOn(false);
@@ -853,9 +864,11 @@ ${note}` : ran.length ? `${text}
 
   // Esc hides the suggestion list until the prompt text changes.
   const suggestOn = focus === 'prompt' && prompt !== dismissed;
-  const slashSuggestions = suggestOn ? matchSlashSuggestions(prompt) : [];
+  const slashSuggestions = suggestOn ? matchSlashSuggestions(prompt, recentCmds) : [];
+  const slashSel = slashPick.prompt === prompt ? Math.min(slashPick.i, slashSuggestions.length - 1) : 0;
+  useEffect(() => setSlashPick({ prompt: null, i: 0 }), [prompt]); // a new prompt starts at the most likely command
   const fileSuggestions = suggestOn && !slashSuggestions.length ? completeAtFile(prompt, cursor, cwd) : [];
-  const suggestRows = slashSuggestions.length ? Math.min(4, slashSuggestions.length) + 1 : fileSuggestions.length ? Math.min(4, fileSuggestions.length) + 1 : 0;
+  const suggestRows = slashSuggestions.length ? Math.min(SLASH_ROWS, slashSuggestions.length) + 1 : fileSuggestions.length ? Math.min(4, fileSuggestions.length) + 1 : 0;
 
   // Header 3 rows, prompt box (2 border + lines) + 1 marginTop = 3 + lines, next line 1, footer 1, plus 1 spare = rows - 9 - lines.
   const chatHeight = Math.max(3, rows - 9 - visiblePromptLines.length - menuBoxRows - suggestRows);
@@ -1098,6 +1111,10 @@ ${note}` : ran.length ? `${text}
     // Prompt focus
     const c = conv.current;
     if (ev.kind === 'escape' && (slashSuggestions.length || fileSuggestions.length)) return setDismissed(prompt);
+    if ((ev.kind === 'up' || ev.kind === 'down') && slashSuggestions.length) {
+      const n = slashSuggestions.length;
+      return setSlashPick({ prompt, i: (slashSel + (ev.kind === 'up' ? n - 1 : 1)) % n });
+    }
     if (chatOn) {
       if (ev.kind === 'escape') {
         // Esc never stops a running agent (/stop does). When idle it returns to the home screen.
@@ -1116,8 +1133,8 @@ ${note}` : ran.length ? `${text}
     }
 
     if (ev.kind === 'tab') {
-      if (!ev.shift && slashSuggestions.length && prompt.trim() !== slashSuggestions[0].cmd) {
-        const completed = `${slashSuggestions[0].cmd}${slashSuggestions[0].args ? ' ' : ''}`;
+      if (!ev.shift && slashSuggestions.length && prompt.trim() !== slashSuggestions[slashSel].cmd) {
+        const completed = `${slashSuggestions[slashSel].cmd}${slashSuggestions[slashSel].args ? ' ' : ''}`;
         return setPrompt(completed);
       }
       if (!ev.shift && fileSuggestions.length) {
@@ -1188,12 +1205,15 @@ ${note}` : ran.length ? `${text}
     }
 
     if (ev.kind === 'return') {
-      // A partial command like "/re" runs the top suggestion, as Tab would complete it.
-      const parsed = parseSlashCommand(prompt) || (slashSuggestions[0] ? parseSlashCommand(slashSuggestions[0].cmd) : null);
+      // With the / list open, Enter runs the highlighted command: the last one used for a bare "/",
+      // otherwise the most likely match. A prompt that starts with "/" is never sent as chat.
+      const parsed = slashSuggestions.length ? parseSlashCommand(slashSuggestions[slashSel].cmd) : parseSlashCommand(prompt);
       if (!parsed && prompt[cursor - 1] === '\\') {
         return setInput(({ text, pos }) => ({ text: `${text.slice(0, pos - 1)}\n${text.slice(pos)}`, pos }));
       }
       if (parsed && (!c.turn || ['/stop', '/copy', '/status', '/usage', '/tools', '/diff', '/note'].includes(parsed.cmd))) return runSlash(parsed);
+      if (parsed) return flash(`${parsed.cmd} waits until the agent finishes. Type /stop to stop it.`);
+      if (prompt.startsWith('/')) return flash(`Unknown command ${prompt.split(/\s/)[0]}. Start with a space to send it as chat.`);
       if (!chatOn) openChat();
       if (prompt.trim()) send(prompt.trim());
       return;
@@ -1297,12 +1317,19 @@ ${note}` : ran.length ? `${text}
 
   const suggestBar = slashSuggestions.length
     ? h(Box, { flexDirection: 'column', paddingX: 1, marginTop: 0 },
-        slashSuggestions.slice(0, 4).map((s, i) =>
-          h(Text, { key: s.cmd, dimColor: i > 0 },
-            h(Text, { color: 'cyan', bold: i === 0 }, s.cmd.padEnd(10)),
-            s.args ? h(Text, { dimColor: true }, `${s.args}  `) : '  ',
-            h(Text, { dimColor: true }, s.desc))),
-        h(Text, { dimColor: true }, 'Tab completes · Enter runs'))
+        (() => {
+          const first = Math.max(0, Math.min(slashSel - 2, slashSuggestions.length - SLASH_ROWS)); // keep the choice near the top
+          return slashSuggestions.slice(first, first + SLASH_ROWS).map((s, j) => {
+            const on = first + j === slashSel;
+            const last = prompt.trim() === '/' && s.cmd === recentCmds[0];
+            return h(Text, { key: s.cmd, wrap: 'truncate', dimColor: !on },
+              h(Text, { color: 'cyan', bold: on }, `${on ? '›' : ' '} ${s.cmd.padEnd(10)}`),
+              s.args ? h(Text, { dimColor: true }, `${s.args}  `) : '  ',
+              h(Text, { dimColor: true }, s.desc),
+              last ? h(Text, { color: 'yellow' }, '  (last used)') : null);
+          });
+        })(),
+        h(Text, { dimColor: true }, `↑↓ choose · Enter runs · Tab completes · Esc closes${slashSuggestions.length > SLASH_ROWS ? ` · ${slashSel + 1}/${slashSuggestions.length}` : ''}`))
     : fileSuggestions.length
       ? h(Box, { flexDirection: 'column', paddingX: 1 },
           h(Text, { dimColor: true }, `Files: ${fileSuggestions.map((f, i) => (i === 0 ? `[${f.value}]` : f.value)).join('  ')}  (Tab completes)`))
