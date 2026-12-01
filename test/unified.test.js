@@ -7,7 +7,7 @@ import React from 'react';
 import { render } from 'ink-testing-library';
 
 import { resolveTarget, matchRoute } from '../src/route.js';
-import { loadOf, pickAccount, codexUsageFrom } from '../src/usage.js';
+import { loadOf, pickAccount, codexUsageFrom, agyUsageFrom } from '../src/usage.js';
 import { buildLaunch, resolveSwitch, supervise, requestSwitch } from '../src/launch.js';
 import { loadConfig } from '../src/profiles.js';
 import { routeHint, promptNudge, statusline } from '../src/hooks.js';
@@ -107,7 +107,7 @@ test('supervisor hands off from one agent to the next on hydra switch', async ()
   assert.match(fs.readFileSync(path.join(repo, 'codex-ran.txt'), 'utf8'), /HANDOFF\.md/);
   assert.equal(fs.readFileSync(path.join(repo, 'HANDOFF.md'), 'utf8'), 'from claude');
   assert.match(logs[0], /claude\/default → codex/);
-  assert.throws(() => requestSwitch({}, undefined), /Not running inside Hydra/);
+  assert.throws(() => requestSwitch({}, ''), /Not running inside Hydra/); // '' not undefined: the suite may itself run inside Hydra
   fs.rmSync(hydraHome, { recursive: true, force: true });
 });
 
@@ -243,6 +243,13 @@ test('chat parses each agent\'s headless events into one shape', async () => {
   const { parseEvent } = await import('../src/chat.js');
   assert.deepEqual(parseEvent('claude', { type: 'system', subtype: 'init', session_id: 's1' }), [{ session: 's1' }]);
   assert.deepEqual(parseEvent('claude', { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'hi' } } }), [{ text: 'hi' }]);
+  // toolDone marks the safe point to add a message sent mid-task; a subagent's tool result is not one.
+  assert.deepEqual(parseEvent('claude', { type: 'user', message: { content: [{ type: 'tool_result' }] } }), [{ toolDone: true }]);
+  assert.deepEqual(parseEvent('claude', { type: 'user', parent_tool_use_id: 'x', message: { content: [{ type: 'tool_result' }] } }), []);
+  assert.deepEqual(parseEvent('codex', { type: 'item.completed', item: { type: 'command_execution' } }), [{ toolDone: true }]);
+  const agyState = {};
+  parseEvent('agy', { step_update: { step_type: 'run_command', step_index: 1 } }, agyState);
+  assert.deepEqual(parseEvent('agy', { step_update: { step_type: 'agent_response', text_delta: 'ok' } }, agyState), [{ toolDone: true }, { text: 'ok' }]);
   assert.deepEqual(parseEvent('claude', { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }] } }), [{ tool: 'Bash', detail: 'npm test' }]);
   assert.deepEqual(parseEvent('claude', { type: 'result', is_error: false, session_id: 's1' }), [{ session: 's1', done: true }]);
   assert.deepEqual(parseEvent('codex', { type: 'item.completed', item: { type: 'agent_message', text: '47' } }), [{ text: '47\n' }]);
@@ -333,7 +340,7 @@ test('a message that hits a usage limit is sent again on another account', async
   await tick();
   assert.equal(calls.length, 2);
   assert.notEqual(calls[0].account, calls[1].account);
-  assert.match(ui.lastFrame(), /out of usage: sending again/);
+  assert.match(ui.lastFrame(), /out of usage: handing this message/);
   assert.match(ui.lastFrame(), /hello/);
   ui.unmount();
 });
@@ -656,11 +663,11 @@ test('the chat fits the screen, shows a spinner while working, and the wheel scr
   ui.unmount();
 });
 
-test('a message sent while the agent works is queued; the spinner names the agent that runs', async () => {
+test('a message sent mid-task reaches the agent after its current tool call; the spinner names the agent that runs', async () => {
   const { EventEmitter } = await import('node:events');
   const runs = [];
   const run = (target, opts) => {
-    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    const turn = Object.assign(new EventEmitter(), { stop() { turn.stopped = true; setTimeout(() => turn.emit('exit', 1), 0); } });
     runs.push({ target, prompt: opts.prompt, turn });
     return turn;
   };
@@ -672,11 +679,16 @@ test('a message sent while the agent works is queued; the spinner names the agen
     await type('one');
     await type('two');
     assert.equal(runs.length, 1, 'second message waits');
-    assert.match(ui.lastFrame(), /queued, sends when this reply ends: two/);
-    runs[0].turn.emit('event', { done: true });
+    assert.match(ui.lastFrame(), /adding after the current step: two/);
+    runs[0].turn.emit('event', { tool: 'Bash', detail: 'npm test' });
+    await tick();
+    assert.equal(runs.length, 1, 'never cut a tool call short');
+    runs[0].turn.emit('event', { toolDone: true });
+    await tick();
+    assert.ok(runs[0].turn.stopped, 'stops once the tool call is done');
     await tick();
     assert.equal(runs.length, 2);
-    assert.match(runs[1].prompt, /two/);
+    assert.match(runs[1].prompt, /two[\s\S]*paused after your last tool call/);
     runs[1].turn.emit('event', { done: true });
     await tick();
     // Pick codex in the agent picker: Tab, Enter opens the menu, Down to codex, Enter.
@@ -711,4 +723,76 @@ test('markdown tables are drawn with box lines and fit the width', async () => {
   assert.ok(lines[1].bold && /│ a +│ b +│/.test(lines[1].text), 'header row');
   assert.ok(!lines.some((l) => l.text.includes('---')), 'the separator row is not shown as text');
   assert.deepEqual(markdownLines('- **x**', 20).map((l) => l.text), ['• x']);
+});
+
+test('copy skips code borders and rejoins wrapped lines; LaTeX renders as Unicode', async () => {
+  const { selectionText, chatLines } = await import('../src/ui.js');
+  const { latexToText, matchSlashSuggestions, parseSlashCommand } = await import('../src/format.js');
+  const path = 'C:/Users/me/scratch/paper/Unexpected_Call.docx';
+  const lines = chatLines([{ kind: 'text', text: 'Run this:\n```powershell\nInvoke-Item "' + path + '"\n```\nlong prose line that wraps' }], 24);
+  const rows = new Map(lines.map((l, i) => [i + 1, { ...l, x: 1 }]));
+  const all = selectionText(rows, { x1: 1, y1: 1, x2: 99, y2: lines.length });
+  assert.equal(all, `Run this:\nInvoke-Item "${path}"\nlong prose line that wraps`);
+  assert.equal(latexToText(String.raw`\hat{\beta} = (X^\top X)^{-1}X^\top y`), 'β̂ = (Xᵀ X)⁻¹Xᵀ y');
+  assert.equal(latexToText(String.raw`\frac{a+b}{2} \le \sum_{i=1}^{n} \alpha_i`), '(a+b)/2 ≤ ∑ᵢ₌₁ⁿ αᵢ');
+  assert.equal(matchSlashSuggestions('/us')[0].cmd, '/usage');
+  assert.equal(parseSlashCommand('/limits').cmd, '/usage');
+});
+
+test('an agent you picked by hand that runs out hands the message to another agent', async () => {
+  const { EventEmitter } = await import('node:events');
+  const cfg = loadConfig(mkTmp());
+  cfg.routes = [];
+  const calls = [];
+  const run = (target, opts) => {
+    calls.push({ agent: target.agent, prompt: opts.prompt });
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    setTimeout(() => {
+      turn.emit('event', calls.length === 1 ? { error: 'quota exhausted' } : { text: 'took over' });
+      turn.emit('event', { done: true });
+    }, 5);
+    return turn;
+  };
+  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], run, noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 80));
+  await tick();
+  for (const ch of '/agent agy') ui.stdin.write(ch);
+  await tick();
+  ui.stdin.write('\r');
+  await tick();
+  for (const ch of 'do it') ui.stdin.write(ch);
+  await tick();
+  ui.stdin.write('\r');
+  for (let i = 0; i < 20 && calls.length < 2; i++) await tick();
+  await tick();
+  assert.equal(calls[0].agent, 'agy');
+  assert.notEqual(calls[1].agent, 'agy');
+  assert.match(calls[1].prompt, /do it$/);
+  assert.match(ui.lastFrame(), /took over/);
+  ui.unmount();
+});
+
+test('tool lines use the provider colours, falling back to the turn agent', async () => {
+  const { chatLines } = await import('../src/ui.js');
+  const { TOOL_COLOR } = await import('../src/format.js');
+  const lines = chatLines([
+    { kind: 'turn', agent: 'codex', text: 'codex' },
+    { kind: 'tool', tool: 'shell', detail: 'npm test' },
+    { kind: 'tool', tool: 'Bash', detail: 'ls', agent: 'claude' },
+  ], 80);
+  const tools = lines.filter((l) => l.text.includes('⏺'));
+  assert.deepEqual(tools.map((l) => l.runs[0].color), [TOOL_COLOR.codex[0], TOOL_COLOR.claude[0]]);
+  assert.equal(tools[0].runs[1].color, TOOL_COLOR.codex[1]);
+  assert.equal(tools[0].runs.map((r) => r.text).join(''), tools[0].text);
+});
+
+test('agy usage comes from the latest quota hit in its logs', () => {
+  const dir = mkTmp();
+  fs.mkdirSync(path.join(dir, 'log'));
+  fs.writeFileSync(path.join(dir, 'log', 'cli-1.log'), 'I1201 10:00:00.1 x ok\nE1201 16:41:23.070688 491 x.go:1] Individual quota reached. Please upgrade. Resets in 3h13m21s.\n');
+  fs.writeFileSync(path.join(dir, 'cli.log'), 'E1201 09:00:00.1 1 x] Individual quota reached. Resets in 1h.\n');
+  const u = agyUsageFrom(dir, new Date(2026, 11, 1, 17, 0, 0));
+  assert.equal(u.windows[0].usedPct, 100);
+  assert.equal(u.windows[0].resetsAt, new Date(2026, 11, 1, 19, 54, 44).getTime() / 1000);
+  assert.equal(agyUsageFrom(dir, new Date(2026, 11, 1, 20, 0, 0)), null, 'reset has passed');
 });

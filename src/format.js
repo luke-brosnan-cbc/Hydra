@@ -3,6 +3,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 export const AGENT_COLOR = { claude: '#d97757', codex: '#10a37f', agy: '#4285f4' };
+// Tool lines: [name, detail] shades of each provider colour, light enough to read on a dark background.
+export const TOOL_COLOR = { claude: ['#f0a585', '#c4876c'], codex: ['#4ade80', '#6fbf9c'], agy: ['#7fb0ff', '#7e9bcc'] };
 
 // Provider-specific pulsing glyphs and palettes for active turns.
 export const SPINNERS = {
@@ -235,10 +237,54 @@ export function moveCursorVertical(text, cursor, width, delta) {
   return target.start + Math.min(col, maxCol);
 }
 
-// Parses inline Markdown (**bold**, *italic*, `code`, [label](url)) into styled runs.
+const TEX = {
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε', zeta: 'ζ', eta: 'η', theta: 'θ', iota: 'ι', kappa: 'κ',
+  lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π', rho: 'ρ', sigma: 'σ', tau: 'τ', phi: 'φ', varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
+  Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Pi: 'Π', Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+  sum: '∑', prod: '∏', int: '∫', partial: '∂', nabla: '∇', infty: '∞', cdot: '·', times: '×', div: '÷', pm: '±', mp: '∓',
+  le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠', approx: '≈', sim: '∼', equiv: '≡', propto: '∝',
+  to: '→', rightarrow: '→', leftarrow: '←', Rightarrow: '⇒', Leftrightarrow: '⇔', iff: '⇔', mapsto: '↦',
+  in: '∈', notin: '∉', subset: '⊂', subseteq: '⊆', cup: '∪', cap: '∩', forall: '∀', exists: '∃', emptyset: '∅', neg: '¬',
+  land: '∧', lor: '∨', ldots: '…', cdots: '⋯', dots: '…', prime: '′', mid: '|', quad: '  ', qquad: '    ', top: '⊤',
+};
+const BB = { R: 'ℝ', N: 'ℕ', Z: 'ℤ', Q: 'ℚ', C: 'ℂ', E: '𝔼', P: 'ℙ' };
+const ACCENT = { hat: '̂', bar: '̄', overline: '̄', tilde: '̃', vec: '⃗', dot: '̇' };
+const SUP = Object.fromEntries([...'0123456789+-=()nijkT'].map((c, i) => [c, [...'⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱʲᵏᵀ'][i]]));
+const SUB = Object.fromEntries([...'0123456789+-=()aeijkmnoprstuvx'].map((c, i) => [c, [...'₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑᵢⱼₖₘₙₒₚᵣₛₜᵤᵥₓ'][i]]));
+SUP['⊤'] = 'ᵀ';
+const script =(body, map, mark) => ([...body].every((c) => map[c]) ? [...body].map((c) => map[c]).join('') : `${mark}${body.length > 1 ? `(${body})` : body}`);
+
+// Best-effort LaTeX -> Unicode so equations read in a terminal: \frac{a}{b} -> a/b, x^2 -> x², \alpha -> α.
+export function latexToText(tex = '') {
+  let s = String(tex).replace(/\\(?:left|right|big|Big|bigg|Bigg|displaystyle|limits)\b/g, '').replace(/\\[,;:! ]/g, ' ');
+  for (let prev; prev !== s;) {
+    prev = s;
+    s = s
+      .replace(/\\([A-Za-z]+)/g, (m, name) => TEX[name] ?? m)
+      .replace(/\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathcal|boldsymbol|operatorname)\{([^{}]*)\}/g, '$1')
+      .replace(/\\mathbb\{([^{}])\}/g, (_, c) => BB[c] || c)
+      .replace(/\\(hat|bar|overline|tilde|vec|dot)\{([^{}])\}/g, (_, a, c) => c + ACCENT[a])
+      .replace(/\\(hat|bar|tilde|vec)\s*([^\s{}\\])/g, (_, a, c) => c + ACCENT[a])
+      .replace(/\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}/g, (_, a, b) => `${/^\w+$/.test(a) ? a : `(${a})`}/${/^\w+$/.test(b) ? b : `(${b})`}`)
+      .replace(/\\sqrt\{([^{}]*)\}/g, (_, a) => (a.length > 1 ? `√(${a})` : `√${a}`))
+      .replace(/\^\{([^{}]*)\}/g, (_, a) => script(a, SUP, '^'))
+      .replace(/_\{([^{}]*)\}/g, (_, a) => script(a, SUB, '_'));
+  }
+  return s
+    .replace(/\\([A-Za-z]+)/g, (m, name) => TEX[name] ?? name)
+    .replace(/\^([^\s{}\\(])/g, (_, a) => script(a, SUP, '^'))
+    .replace(/_([^\s{}\\(])/g, (_, a) => script(a, SUB, '_'))
+    .replace(/[{}]/g, '')
+    .replace(/ {2,}/g, ' ')
+    .trim();
+}
+
+const MATH_COLOR = '#c4b5fd';
+
+// Parses inline Markdown (**bold**, *italic*, `code`, [label](url), $math$) into styled runs.
 export function parseInline(raw = '', baseStyle = {}) {
   const runs = [];
-  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*(?!\s)[^*]+(?<!\s)\*)|(\[([^\]]+)\]\(([^)]+)\))/g;
+  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*(?!\s)[^*]+(?<!\s)\*)|(\[([^\]]+)\]\(([^)]+)\))|\$\$([^$]+)\$\$|\$(?![\s\d])([^$\n]+?)(?<!\s)\$|\\\((.+?)\\\)/g;
   let last = 0;
   let m;
   while ((m = re.exec(raw)) !== null) {
@@ -247,6 +293,7 @@ export function parseInline(raw = '', baseStyle = {}) {
     else if (m[2] || m[3]) runs.push({ text: (m[2] || m[3]).slice(2, -2), ...baseStyle, bold: true });
     else if (m[4]) runs.push({ text: m[4].slice(1, -1), ...baseStyle, italic: true });
     else if (m[5]) runs.push({ text: m[6], ...baseStyle, color: baseStyle.color || '#60a5fa', underline: true });
+    else runs.push({ text: latexToText(m[8] ?? m[9] ?? m[10]), ...baseStyle, color: baseStyle.color || MATH_COLOR });
     last = m.index + m[0].length;
   }
   if (last < raw.length) runs.push({ text: raw.slice(last), ...baseStyle });
@@ -287,7 +334,8 @@ export function wrapRuns(runs, width, indent = '', contIndent = indent, indentSt
     }
     const segRuns = sliceRuns(runs, offset, offset + cut);
     const fullRuns = pfx ? [{ text: pfx, ...indentStyle }, ...segRuns] : segRuns;
-    out.push({ text: pfx + plain.slice(offset, offset + cut), runs: fullRuns });
+    // pre: decoration columns that copy skips. soft: a wrapped continuation that copy joins back with a space.
+    out.push({ text: pfx + plain.slice(offset, offset + cut), runs: fullRuns, ...(first ? {} : { pre: pfx.length, soft: true }) });
     offset += cut;
     if (offset < plain.length && plain[offset] === ' ') offset++;
     first = false;
@@ -308,7 +356,7 @@ export function tableLines(block, width) {
   while (w.reduce((a, b) => a + b, 0) + 3 * n + 1 > width && Math.max(...w) > 3) w[w.indexOf(Math.max(...w))]--;
   const rule = (l, m, r) => {
     const text = l + w.map((x) => '─'.repeat(x + 2)).join(m) + r;
-    return { text, dim: true, runs: [{ text, dim: true }] };
+    return { text, dim: true, skip: true, runs: [{ text, dim: true }] };
   };
   const out = [rule('┌', '┬', '┐')];
   rows.forEach((r, ri) => {
@@ -331,6 +379,7 @@ export function formatMarkdown(md, width, { accent = 'cyan' } = {}) {
   const rawLines = clean.split('\n');
   const out = [];
   let inCode = false;
+  let mathBuf = null;
   let tableBuf = [];
 
   const flushTable = () => {
@@ -347,11 +396,11 @@ export function formatMarkdown(md, width, { accent = 'cyan' } = {}) {
         inCode = true;
         const lang = fence[1] ? ` ${fence[1]} ` : '';
         const rule = `╭─${lang}${'─'.repeat(Math.max(2, Math.min(24, width - 4 - lang.length)))}`;
-        out.push({ text: rule, dim: true, runs: [{ text: rule, dim: true }] });
+        out.push({ text: rule, dim: true, skip: true, runs: [{ text: rule, dim: true }] });
       } else {
         inCode = false;
         const rule = `╰${'─'.repeat(Math.min(26, Math.max(4, width - 2)))}`;
-        out.push({ text: rule, dim: true, runs: [{ text: rule, dim: true }] });
+        out.push({ text: rule, dim: true, skip: true, runs: [{ text: rule, dim: true }] });
       }
       continue;
     }
@@ -359,11 +408,23 @@ export function formatMarkdown(md, width, { accent = 'cyan' } = {}) {
     if (inCode) {
       const w = Math.max(4, width - 2);
       let s = line;
+      let join = false; // a hard-wrapped code line copies back as one line
       do {
         const chunk = s.slice(0, w);
-        out.push({ text: `│ ${chunk}`, runs: [{ text: '│ ', dim: true }, { text: chunk, color: '#a5f3fc' }] });
+        out.push({ text: `│ ${chunk}`, pre: 2, join, runs: [{ text: '│ ', dim: true }, { text: chunk, color: '#a5f3fc' }] });
         s = s.slice(w);
+        join = true;
       } while (s.length);
+      continue;
+    }
+
+    // Display math: $$ or \[ on its own line opens a block, $$ or \] closes it.
+    if (mathBuf || /^\s*(\$\$|\\\[)\s*$/.test(line)) {
+      if (!mathBuf) mathBuf = [];
+      else if (/^\s*(\$\$|\\\])\s*$/.test(line)) {
+        out.push(...wrapRuns([{ text: latexToText(mathBuf.join(' ')), color: MATH_COLOR }], width, '    ', '    '));
+        mathBuf = null;
+      } else mathBuf.push(line);
       continue;
     }
 
@@ -395,7 +456,7 @@ export function formatMarkdown(md, width, { accent = 'cyan' } = {}) {
     const quote = /^>\s?(.*)$/.exec(line);
     if (quote) {
       const runs = parseInline(quote[1], { dim: true, italic: true });
-      out.push(...wrapRuns(runs, width, '▎ ', '▎ ', { dim: true }).map((l) => ({ ...l, dim: true })));
+      out.push(...wrapRuns(runs, width, '▎ ', '▎ ', { dim: true }).map((l) => ({ ...l, dim: true, pre: 2 })));
       continue;
     }
 
@@ -454,7 +515,7 @@ export function collapseEntries(entries, { verbose = false } = {}) {
       const rest = group.slice(1);
       const details = [...new Set(rest.map((g) => (g.detail ? path.basename(g.detail.split(/\s+/)[0]) || g.detail : g.tool)).filter(Boolean))].slice(0, 4);
       const summary = details.length ? `${details.join(', ')}${rest.length > details.length ? ', …' : ''}` : `${rest.length} steps`;
-      out.push({ kind: 'tool', tool: `+${rest.length} more`, detail: `${summary}  (Ctrl+T to expand)`, collapsed: true });
+      out.push({ kind: 'tool', tool: `+${rest.length} more`, detail: `${summary}  (Ctrl+T to expand)`, collapsed: true, agent: group[0].agent });
     }
   }
   return out;
@@ -518,7 +579,9 @@ export const SLASH_COMMANDS = [
   { cmd: '/copy', args: '[code|all|prompt]', desc: 'Copy last reply, last code block, full chat, or prompt' },
   { cmd: '/resume', args: '[filter words]', desc: 'Search and resume saved Hydra chats & native sessions' },
   { cmd: '/new', args: '', desc: 'Start a fresh empty chat (/clear)' },
+  { cmd: '/stop', args: '', desc: 'Stop the running agent. Send a message to carry on' },
   { cmd: '/status', args: '', desc: 'Show target, context %, token/cache stats, and account usage' },
+  { cmd: '/usage', args: '', desc: 'Show usage bars and reset times for every agent and account' },
   { cmd: '/diff', args: '', desc: 'Show git status and diff stat inline (0 tokens)' },
   { cmd: '/note', args: '[refresh]', desc: 'Show or refresh the rolling handover note' },
   { cmd: '/tools', args: '', desc: 'Toggle compact vs expanded tool call log (Ctrl+T)' },
@@ -532,7 +595,7 @@ export const SLASH_COMMANDS = [
 const ALIASES = new Map([
   ['clear', '/new'],
   ['handoff', '/compact'],
-  ['usage', '/status'],
+  ['limits', '/usage'],
   ['tokens', '/status'],
   ['cost', '/status'],
   ['git', '/diff'],

@@ -5,7 +5,7 @@ import { accountRoots } from './adapters.js';
 
 // Usage per account, normalised to { windows: [{ label, usedPct, resetsAt (epoch s) }], updatedAt }.
 // Claude: saved by the status line hook (rate_limits). Codex: read from the newest transcript.
-// Antigravity: not exposed, so it counts as unknown (always available).
+// Antigravity: has no usage API. Its log records each limit hit with the reset time, so an account reads as full until then.
 
 const usageFile = (agent, account, hydraHome) => path.join(hydraHome, 'usage', `${agent}-${account}.json`);
 
@@ -69,7 +69,30 @@ export function readUsage(agent, account, { cfg = loadConfig(), hydraHome = getH
     }
     return null;
   }
+  if (agent === 'agy') {
+    const root = accountRoots('agy', cfg, home).find((r) => r.account === account);
+    return root ? agyUsageFrom(path.dirname(root.dir)) : null;
+  }
   return null;
+}
+
+// Latest "quota reached ... Resets in 3h16m20s" in agy's logs (cli.log and log/*.log), as a full window until the reset.
+// Log lines look like "E1201 16:38:24.445303 ..." in local time with no year.
+export function agyUsageFrom(cliDir, now = new Date()) {
+  const logs = [path.join(cliDir, 'cli.log'), ...(fs.existsSync(path.join(cliDir, 'log')) ? fs.readdirSync(path.join(cliDir, 'log')).map((f) => path.join(cliDir, 'log', f)) : [])]
+    .filter((f) => fs.existsSync(f))
+    .map((f) => ({ f, m: fs.statSync(f).mtimeMs }))
+    .filter(({ m }) => m > now.getTime() - 7 * 864e5); // agy writes one log per run; no window is longer than a week
+  let best = 0;
+  for (const { f } of logs) {
+    for (const m of fs.readFileSync(f, 'utf8').matchAll(/^[EWI](\d\d)(\d\d) (\d\d):(\d\d):(\d\d)\.\d+ .*?quota reached.*?Resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/gim)) {
+      const at = new Date(now.getFullYear(), Number(m[1]) - 1, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]));
+      if (at > now) at.setFullYear(at.getFullYear() - 1); // a December log read in January
+      const resetsAt = at.getTime() / 1000 + Number(m[6] || 0) * 3600 + Number(m[7] || 0) * 60 + Number(m[8] || 0);
+      best = Math.max(best, resetsAt);
+    }
+  }
+  return best > now.getTime() / 1000 ? { windows: [{ label: 'quota', usedPct: 100, resetsAt: best }], updatedAt: now.getTime() } : null;
 }
 
 // Highest use across windows. A window whose reset time has passed counts as 0. Unknown counts as 0.

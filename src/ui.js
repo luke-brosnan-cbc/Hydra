@@ -11,6 +11,8 @@ import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushC
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 import {
   AGENT_COLOR,
+  TOOL_COLOR,
+  SPINNERS,
   spinnerFrame,
   wrapText,
   isNewline,
@@ -48,6 +50,7 @@ const CHIPS = ['agent', 'account', 'model', 'effort'];
 const NOTE_FROM = 12000;
 const MENU_MAX = 10;
 const MAX_PROMPT_ROWS = 7;
+const STEER_NOTE = '(The user sent this while you were working. You were paused after your last tool call so you could read it. Take it into account and carry on with the task.)';
 
 // SGR mouse report: ESC [ < button ; x ; y M (press/motion) or m (release). Ink may strip the ESC.
 const MOUSE_RE = /\x1b?\[<(\d+);(\d+);(\d+)([mM])/g;
@@ -76,20 +79,28 @@ export function chipColumns(labels, columns) {
   });
 }
 
-function Logo() {
+// Terminal stand-ins for each provider's logo, shown next to the title.
+const PROVIDER_MARK = { claude: '✻ Claude', codex: '◈ OpenAI', agy: '✦ Gemini' };
+const MARK_W = 11;
+
+// Title in the current provider's palette (orange, green or blue), still multi-coloured.
+function Logo({ agent }) {
   const [t, setT] = useState(0);
   useEffect(() => {
     if (t >= 20) return undefined;
     const id = setInterval(() => setT((v) => v + 1), 65);
     return () => clearInterval(id);
   }, [t >= 20]);
-  return h(Box, { flexDirection: 'column' },
-    LOGO.map((line, row) =>
-      h(Text, { key: row }, [...line].map((ch, col) =>
-        h(Text, { key: col, color: GRADIENT[(col + row + t) % GRADIENT.length] }, ch)))));
+  const palette = SPINNERS[agent]?.colors || GRADIENT;
+  return h(Box, null,
+    h(Box, { flexDirection: 'column' },
+      LOGO.map((line, row) =>
+        h(Text, { key: row }, [...line].map((ch, col) =>
+          h(Text, { key: col, color: palette[(col + row + t) % palette.length] }, ch))))),
+    agent && h(Box, { marginLeft: 2, alignItems: 'center' }, h(Text, { bold: true, color: AGENT_COLOR[agent] }, PROVIDER_MARK[agent])));
 }
 
-const THEME = { claude: '#d97757', codex: '#e5e7eb', agy: '#4285f4' };
+const THEME = AGENT_COLOR;
 const EMBLEM_W = EMBLEM.none[0].length;
 const SMALL_W = EMBLEM_SMALL.none[0].length;
 
@@ -166,8 +177,9 @@ export function chatLines(entries, width, { verboseTools = false } = {}) {
           const sp = s.lastIndexOf(' ', avail);
           if (sp > 0) cut = sp;
         }
-        const chunk = pfx + s.slice(0, cut);
-        out.push({ text: chunk, runs: [{ text: chunk, ...style }], ...style });
+        // A background (user turns) fills the whole row so questions stand out from answers.
+        const chunk = style.bg ? (pfx + s.slice(0, cut)).padEnd(w) : pfx + s.slice(0, cut);
+        out.push({ text: chunk, runs: [{ text: chunk, ...style }], ...style, pre: pfx.length, soft: !first });
         s = cut < s.length && s[cut] === ' ' ? s.slice(cut + 1) : s.slice(cut);
         first = false;
       } while (s.length);
@@ -184,11 +196,13 @@ export function chatLines(entries, width, { verboseTools = false } = {}) {
     else if (k === 'text' && toolAfter) step.add(i);
   }
 
+  let agentNow = null; // older saved chats have no agent on tool entries; use the turn's agent
   compact.forEach((e, i) => {
     const prev = compact[i - 1];
+    if (e.agent) agentNow = e.agent;
     if (e.kind === 'user') {
       if (out.length) out.push({ text: '', runs: [{ text: '' }] });
-      wrapPlain(e.text, { bold: true, color: '#f8fafc' }, '❯ ', '  ');
+      wrapPlain(e.text, { bold: true, color: '#f8fafc', bg: '#334155' }, '❯ ', '  ');
     } else if (e.kind === 'turn') {
       wrapPlain(`── ${e.text}`, { color: AGENT_COLOR[e.agent], dim: true });
     } else if (e.kind === 'text') {
@@ -202,12 +216,17 @@ export function chatLines(entries, width, { verboseTools = false } = {}) {
           const runs = isStep
             ? [{ text: indent, dim: true }, ...(l.runs || [{ text: l.text }]).map((r) => ({ ...r, dim: true }))]
             : indent ? [{ text: indent }, ...(l.runs || [{ text: l.text }])] : l.runs;
-          out.push({ ...l, ...(isStep ? { dim: true } : {}), text: indent + l.text, runs });
+          out.push({ ...l, ...(isStep ? { dim: true } : {}), text: indent + l.text, runs, pre: indent.length + (l.pre || 0) });
         }
       }
     } else if (e.kind === 'tool') {
       const icon = e.collapsed ? '⎿' : '⏺';
-      wrapPlain(`${icon} ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { color: 'cyan', dim: true }, '  ', '    ');
+      const [nameC, detailC] = TOOL_COLOR[e.agent || agentNow] || ['cyan', 'cyan'];
+      const at = out.length;
+      wrapPlain(`${icon} ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { color: detailC }, '  ', '    ');
+      const head = `  ${icon} ${e.tool}`;
+      const first = out[at];
+      if (first?.text.startsWith(head)) first.runs = [{ text: head, color: nameC, bold: true }, { text: first.text.slice(head.length), color: detailC }];
     } else if (e.kind === 'error') {
       wrapPlain(`✗ ${e.text}`, { color: 'red' });
     } else {
@@ -224,19 +243,66 @@ function renderStyledLine(line, selSpan = null) {
     const s = Math.max(0, Math.min(text.length, a));
     const e = Math.max(s, Math.min(text.length, b));
     if (e > s) {
-      return h(Text, { wrap: 'truncate' },
+      return h(Text, { wrap: 'truncate', backgroundColor: line.bg },
         text.slice(0, s),
         h(Text, { inverse: true }, text.slice(s, e)),
         text.slice(e));
     }
   }
-  if (!line.runs?.length) return h(Text, { bold: line.bold, color: line.color, dimColor: line.dim, wrap: 'truncate' }, line.text || ' ');
+  if (!line.runs?.length) return h(Text, { bold: line.bold, color: line.color, dimColor: line.dim, backgroundColor: line.bg, wrap: 'truncate' }, line.text || ' ');
   if (line.runs.length === 1 && !line.runs[0].text) return h(Text, null, ' ');
   return h(Text, { wrap: 'truncate' },
-    line.runs.map((r, idx) => h(Text, { key: idx, bold: r.bold, italic: r.italic, underline: r.underline, color: r.color, dimColor: r.dim }, r.text)));
+    line.runs.map((r, idx) => h(Text, { key: idx, bold: r.bold, italic: r.italic, underline: r.underline, color: r.color, dimColor: r.dim, backgroundColor: r.bg }, r.text)));
 }
 
-const fromSession = (s) => s.messages.slice(-20).map((m) => ({ kind: m.role === 'user' ? 'user' : 'text', text: m.text, agent: s.provider }));
+// Selected text from screen rows. Skips borders and box rules, and rejoins lines that only wrapped on screen.
+export function selectionText(rows, { x1, y1, x2, y2 }) {
+  const parts = [];
+  for (let y = y1; y <= y2; y++) {
+    const r = rows.get(y);
+    if (!r || r.skip) continue;
+    const a = Math.max(r.pre || 0, y === y1 ? x1 - r.x : 0);
+    const b = y === y2 ? x2 - r.x + 1 : r.text.length;
+    const chunk = r.text.slice(a, Math.max(a, b));
+    if (parts.length && r.join) parts[parts.length - 1] += chunk;
+    else if (parts.length && r.soft) parts[parts.length - 1] = `${parts[parts.length - 1].trimEnd()} ${chunk}`;
+    else parts.push(chunk);
+  }
+  return parts.map((p) => p.trimEnd()).join('\n').replace(/^\n+|\n+$/g, '');
+}
+
+// Imported native sessions keep tool calls (entries) so the chat and the handover see what was done.
+const fromSession = (s) => (s.entries?.length
+  ? s.entries.map((e) => (e.kind === 'text' ? { ...e, agent: s.provider } : e))
+  : s.messages.map((m) => ({ kind: m.role === 'user' ? 'user' : 'text', text: m.text, agent: s.provider }))).slice(-400);
+
+const fmtReset = (epochS) => {
+  const m = Math.round((epochS * 1000 - Date.now()) / 60000);
+  return m <= 0 ? 'reset' : m < 60 ? `resets in ${m}m` : m < 2880 ? `resets in ${Math.floor(m / 60)}h ${m % 60}m` : `resets in ${Math.round(m / 1440)}d`;
+};
+
+// Markdown usage table for /usage: every agent and account, with bars and reset times.
+export function usageReport(cfg) {
+  const bar = (pct) => `${'█'.repeat(Math.round(pct / 10))}${'░'.repeat(10 - Math.round(pct / 10))}`;
+  const now = Date.now() / 1000;
+  const lines = ['### Usage'];
+  for (const agent of AGENTS) {
+    for (const account of listAccounts(agent, cfg)) {
+      const u = readUsage(agent, account, { cfg });
+      const name = `**${agent}/${account === 'default' ? 'main' : account}**`;
+      if (!u?.windows?.length) {
+        lines.push(`- ${name}: ${agent === 'agy' ? 'no limit hit (Antigravity only reports usage when you hit a limit)' : 'no usage data yet'}`);
+        continue;
+      }
+      const wins = u.windows.map((w) => {
+        const pct = w.resetsAt && w.resetsAt < now ? 0 : Math.min(100, Math.round(w.usedPct));
+        return `${w.label} \`${bar(pct)}\` ${pct}%${w.resetsAt ? ` (${fmtReset(w.resetsAt)})` : ''}`;
+      });
+      lines.push(`- ${name}: ${wins.join(' · ')}`);
+    }
+  }
+  return lines.join('\n');
+}
 
 function ago(ms) {
   const m = Math.max(0, Math.round((Date.now() - ms) / 60000));
@@ -294,10 +360,10 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const [scroll, setScroll] = useState(0);
   const [spinTick, setSpinTick] = useState(0);
 
-  const conv = useRef({ id: null, entries: [], session: null, last: null, running: null, queue: [], fresh: false, turn: null, status: '', startedAt: 0, toolCount: 0, tokens: { input: 0, cached: 0, output: 0 }, note: '', noteUpTo: 0 });
+  const conv = useRef({ id: null, entries: [], session: null, last: null, running: null, steer: [], fresh: false, turn: null, status: '', startedAt: 0, toolCount: 0, tokens: { input: 0, cached: 0, output: 0 }, note: '', noteUpTo: 0 });
   const histRef = useRef({ idx: -1, draft: '' });
   const dragRef = useRef(null);
-  const screenMapRef = useRef({ rows: new Map(), promptRows: new Map() });
+  const screenMapRef = useRef({ rows: new Map(), promptRows: new Map(), promptCopy: new Map() });
   const toastTimer = useRef(null);
   const rerender = () => bump((n) => n + 1);
   const full = useRef({});
@@ -395,12 +461,12 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   };
 
   const autoAccount = (t) => override.account === undefined && !findBoundProfile(cfg, t.agent, cwd) && cfg.defaults.account === 'auto';
-  const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined } = {}) => {
+  const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined, note = '' } = {}) => {
     const c = conv.current;
     if (c.turn) {
-      // Sent while an agent is working: queue it and send automatically when this turn ends.
-      (c.queue ||= []).push({ text, go: () => send(text, base, { auto, agentPinned }) });
-      c.entries.push({ kind: 'notice', text: `queued, sends when this reply ends: ${text}` });
+      // Sent while an agent is working: it reaches the agent as soon as its current tool call finishes.
+      (c.steer ||= []).push({ text, base, auto, agentPinned });
+      c.entries.push({ kind: 'notice', text: `↳ adding after the current step: ${text}` });
       setPrompt('');
       return rerender();
     }
@@ -411,12 +477,15 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
     }
     if (auto) picks[t.agent] = t.account;
     if (t.agent !== base.agent || t.account !== base.account) c.entries.push({ kind: 'notice', text: `${base.agent} · ${base.account} is near its limit: using ${t.agent} · ${t.account}` });
+    if (retry && t.agent !== base.agent) setOverride({ agent: t.agent }); // later messages stay with the agent that took over
     const sameAgent = c.session && c.last && !c.fresh && c.last.agent === t.agent && (c.last.model || null) === (t.model || null);
     const same = Boolean(sameAgent && (c.last.account === t.account || moveSession(t.agent, c.session, c.last.account, t.account, { cfg })));
     if (!retry) c.userAt = c.entries.length;
     const prior = c.entries.slice(0, c.userAt);
     const ran = retry ? c.entries.slice(c.userAt + 1).filter((e) => e.kind === 'tool') : [];
-    const ask = ran.length ? `${text}
+    const ask = note ? `${text}
+
+${note}` : ran.length ? `${text}
 
 (The previous agent was cut off on a usage limit while doing this. It had already run: ${ran.map((e) => `${e.tool} ${e.detail || ''}`.trim()).join('; ')}. Check git diff and the files before you redo any of it.)` : text;
     if (!retry) c.entries.push({ kind: 'user', text });
@@ -448,7 +517,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
       if (e.tool) {
         c.toolCount = (c.toolCount || 0) + 1;
         c.status = `${e.tool}${e.detail ? ` ${e.detail.slice(0, 44)}` : ''}…`;
-        c.entries.push({ kind: 'tool', tool: e.tool, detail: e.detail });
+        c.entries.push({ kind: 'tool', tool: e.tool, detail: e.detail, agent: t.agent });
       }
       if (e.error) c.entries.push({ kind: 'error', text: e.error });
       if (e.tokens) {
@@ -466,6 +535,11 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
           c.entries.push({ kind: 'notice', text: `context ${c.ctxPct}%: the next message starts a fresh session with this conversation` });
         }
       }
+      // A tool call just finished and the user has added a message: stop here and resume with it.
+      if (e.toolDone && c.steer?.length && !turn.stopped) {
+        c.steered = true;
+        turn.stop();
+      }
       if (e.done) end();
       rerender();
     });
@@ -477,10 +551,12 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
       c.running = null;
       c.status = '';
       c.last = t;
-      if (limited && auto && retry < 4) {
+      // Out of usage: hand the same message to another account, or another agent, even one you did not pick.
+      // The next agent gets the chat, the tool calls already run and the git state, so you never retype the prompt.
+      if (limited && retry < 4 && process.env.HYDRA_FAILOVER !== 'off') {
         full.current[`${t.agent}/${t.account}`] = Date.now();
-        c.entries.push({ kind: 'notice', text: `${t.agent} · ${t.account} is out of usage: sending again on another account` });
-        setTimeout(() => send(text, base, { retry: retry + 1, auto, agentPinned }), 0);
+        c.entries.push({ kind: 'notice', text: `${t.agent} · ${t.account} is out of usage: handing this message to the next account or agent` });
+        setTimeout(() => send(text, base, { retry: retry + 1, auto: true, agentPinned: false }), 0);
         return rerender();
       }
       const req = takeSignal(signalFile);
@@ -497,7 +573,13 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
       }
       refreshNote();
       save();
-      if (!req && c.queue?.length) setTimeout(c.queue.shift().go, 0);
+      if (!req && c.steer?.length) {
+        const added = c.steer.splice(0);
+        const cut = c.steered;
+        c.steered = false;
+        const { base: b, auto: a, agentPinned: p } = added[0];
+        setTimeout(() => send(added.map((m) => m.text).join('\n\n'), b, { auto: a, agentPinned: p, note: cut ? STEER_NOTE : '' }), 0);
+      }
       rerender();
     };
     turn.on('exit', end);
@@ -530,7 +612,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
       session,
       last: lastTarget,
       running: null,
-      queue: [],
+      steer: [],
       fresh: false,
       turn: null,
       status: '',
@@ -679,6 +761,17 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
         ...usageLines,
       ].join('\n'));
     }
+    if (cmd === '/stop') {
+      const c = conv.current;
+      if (!c.turn) return flash('Nothing is running.');
+      // Messages not sent yet go back to the prompt box, so nothing is lost.
+      const added = (c.steer || []).splice(0).map((m) => m.text);
+      if (added.length) setInput((v) => { const t = [...added, v.text].filter(Boolean).join('\n'); return { text: t, pos: t.length }; });
+      c.turn.stop();
+      c.entries.push({ kind: 'notice', text: 'stopped. Send a message to carry on from here.' });
+      return rerender();
+    }
+    if (cmd === '/usage') return addNotice(usageReport(cfg));
     if (cmd === '/doctor') return addNotice(`### Hydra doctor\n\`\`\`\n${doctorReport({ cfg })}\n\`\`\``);
     if (cmd === '/help') {
       return addNotice([
@@ -727,13 +820,13 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const elapsedSec = busy ? Math.round((Date.now() - (conv.current.startedAt || Date.now())) / 1000) : 0;
   const liveRow = busy && spin
     ? {
-        text: `${spin.glyph} ${runAgent} is working · ${elapsedSec}s${conv.current.status ? ` · ${conv.current.status}` : ''}${conv.current.toolCount ? ` · ${conv.current.toolCount} tools` : ''} · Esc stops it`,
+        text: `${spin.glyph} ${runAgent} is working · ${elapsedSec}s${conv.current.status ? ` · ${conv.current.status}` : ''}${conv.current.toolCount ? ` · ${conv.current.toolCount} tools` : ''} · /stop stops it`,
         runs: [
           { text: `${spin.glyph} `, color: spin.color, bold: true },
           { text: `${runAgent} is working · ${elapsedSec}s`, color: spin.color, bold: true },
           ...(conv.current.status ? [{ text: ` · ${conv.current.status}`, color: '#e2e8f0' }] : []),
           ...(conv.current.toolCount ? [{ text: ` · ${conv.current.toolCount} tools`, dim: true }] : []),
-          { text: ' · Esc stops it', dim: true },
+          { text: ' · /stop stops it', dim: true },
         ],
       }
     : null;
@@ -749,18 +842,35 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
 
   const maxScroll = Math.max(0, fullChatLines.length - chatHeight);
   const effScroll = Math.min(scroll, maxScroll);
+  const scrollNow = useRef(0);
+  scrollNow.current = effScroll;
   const scrollBy = (delta) => setScroll((v) => Math.max(0, Math.min(maxScroll, Math.min(v, maxScroll) + delta)));
 
   useInput((input, key) => {
     const mouseEvents = parseMouse(input);
     if (mouseEvents.length) {
+      // Chat selections use content rows (screen row minus scroll) so a highlight moves with the text when it scrolls.
+      const toRow = (area, y, s = scrollNow.current) => (area === 'chat' ? y - s : y);
+      const dragTo = (d) => setSelection({ x1: d.startX, y1: d.startY, x2: d.endX, y2: toRow(d.area, d.screenY), area: d.area, text: '' });
       for (const m of mouseEvents) {
-        if (m.button === 64 || m.button === 65) {
-          const up = m.button === 64;
+        if (m.button >= 64 && m.button < 128) { // wheel, also while a button is held
+          const up = (m.button & 1) === 0;
+          const pRows = screenMapRef.current.promptRows;
           if (focus === 'menu' && optsForChip.length) {
             setMenuIdx((i) => (up ? Math.max(0, i - 1) : Math.min(optsForChip.length - 1, i + 1)));
+          } else if (pRows.has(m.y) && wrappedPrompt.lines.length > MAX_PROMPT_ROWS) {
+            // Wheel over a long prompt scrolls the prompt box by moving the cursor a line.
+            setInput(({ text, pos }) => ({ text, pos: moveCursorVertical(text, pos, promptInnerW, up ? -1 : 1) ?? pos }));
           } else if (chatOn) {
-            scrollBy(up ? 3 : -3);
+            // Ref, not state: several wheel events can arrive before the next render.
+            const next = Math.max(0, Math.min(maxScroll, scrollNow.current + (up ? 3 : -3)));
+            scrollNow.current = next;
+            setScroll(next);
+            const d = dragRef.current;
+            if (d?.area === 'chat') {
+              d.endY = toRow('chat', d.screenY, next);
+              setSelection({ x1: d.startX, y1: d.startY, x2: d.endX, y2: d.endY, area: 'chat', text: '' });
+            }
           } else if (recent.length) {
             setFocus('sessions');
             setSel((i) => (up ? Math.max(0, i - 1) : Math.min(recent.length - 1, i + 1)));
@@ -769,10 +879,12 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
         }
 
         if (m.button === 32 && dragRef.current) {
-          dragRef.current.endX = m.x;
-          dragRef.current.endY = m.y;
-          dragRef.current.moved = true;
-          setSelection({ x1: dragRef.current.startX, y1: dragRef.current.startY, x2: m.x, y2: m.y, text: '' });
+          const d = dragRef.current;
+          d.endX = m.x;
+          d.screenY = m.y;
+          d.endY = toRow(d.area, m.y);
+          d.moved = true;
+          dragTo(d);
           continue;
         }
 
@@ -781,19 +893,10 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
           dragRef.current = null;
           if (d.moved && (d.startX !== d.endX || d.startY !== d.endY)) {
             const norm = normSelection({ x1: d.startX, y1: d.startY, x2: d.endX, y2: d.endY });
-            const map = screenMapRef.current.rows;
-            const picked = [];
-            for (let y = norm.y1; y <= norm.y2; y++) {
-              const info = map.get(y);
-              if (!info) continue;
-              const startCol = y === norm.y1 ? Math.max(0, norm.x1 - info.x) : 0;
-              const endCol = y === norm.y2 ? Math.max(0, norm.x2 - info.x + 1) : info.text.length;
-              picked.push(info.text.slice(startCol, endCol).replace(/\s+$/, ''));
-            }
-            const copied = picked.join('\n').replace(/^\n+|\n+$/g, '');
+            const copied = selectionText(d.area === 'chat' ? screenMapRef.current.rows : screenMapRef.current.promptCopy, norm);
             if (copied) {
               copyToClipboard(copied, stdout);
-              setSelection({ ...norm, text: copied });
+              setSelection({ ...norm, area: d.area, text: copied });
               flash(`✓ Copied ${copied.length} chars (Ctrl+C copies again · Esc clears)`);
             } else setSelection(null);
           }
@@ -832,7 +935,8 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
           setFocus('prompt');
         }
         setSelection(null);
-        dragRef.current = { startX: m.x, startY: m.y, endX: m.x, endY: m.y, moved: false };
+        const area = pRow ? 'prompt' : 'chat';
+        dragRef.current = { area, startX: m.x, startY: toRow(area, m.y), endX: m.x, endY: toRow(area, m.y), screenY: m.y, moved: false };
       }
       return;
     }
@@ -939,18 +1043,9 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
     const c = conv.current;
     if (chatOn) {
       if (ev.kind === 'escape') {
-        if (c.turn) {
-          // Stopping also cancels queued messages and restores them to the prompt box rather than losing them.
-          const queued = (c.queue || []).map((q) => q.text);
-          c.queue = [];
-          if (queued.length) {
-            setInput((s) => {
-              const joined = [...queued, s.text].filter(Boolean).join('\n');
-              return { text: joined, pos: joined.length };
-            });
-          }
-          c.turn.stop();
-        } else setChatOn(false);
+        // Esc never stops a running agent (/stop does). When idle it returns to the home screen.
+        if (c.turn) flash('The agent is still working. Type /stop to stop it.');
+        else setChatOn(false);
         return;
       }
       if (ev.kind === 'pageUp') return scrollBy(Math.max(4, chatHeight - 2));
@@ -1036,11 +1131,12 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
     }
 
     if (ev.kind === 'return') {
-      const parsed = parseSlashCommand(prompt);
+      // A partial command like "/re" runs the top suggestion, as Tab would complete it.
+      const parsed = parseSlashCommand(prompt) || (slashSuggestions[0] ? parseSlashCommand(slashSuggestions[0].cmd) : null);
       if (!parsed && prompt[cursor - 1] === '\\') {
         return setInput(({ text, pos }) => ({ text: `${text.slice(0, pos - 1)}\n${text.slice(pos)}`, pos }));
       }
-      if (parsed && (!c.turn || parsed.cmd === '/copy' || parsed.cmd === '/status' || parsed.cmd === '/tools')) return runSlash(parsed);
+      if (parsed && (!c.turn || ['/stop', '/copy', '/status', '/usage', '/tools', '/diff', '/note'].includes(parsed.cmd))) return runSlash(parsed);
       if (!chatOn) openChat();
       if (prompt.trim()) send(prompt.trim());
       return;
@@ -1104,7 +1200,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   };
 
   const placeholder = chatOn
-    ? (busy ? 'Type the next message (queues automatically) · Esc stops the agent' : 'Message (/help for commands · @file to attach path)')
+    ? (busy ? 'Type to add to the task: it reaches the agent after its current step · /stop stops it' : 'Message (/help for commands · @file to attach path)')
     : 'Describe a task, /help for commands, or Enter to open chat';
 
   const promptRowsRendered = !prompt
@@ -1122,9 +1218,10 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
         const after = hasCur ? ln.text.slice(col + 1) : '';
         return h(Box, { key: absRow, width: panelW - 4, justifyContent: 'flex-start' },
           h(Text, { color: absRow === 0 ? AGENT_COLOR[target.agent] : undefined, dimColor: absRow > 0 }, pfx),
+          // Lines are pre-wrapped; truncate stops Ink re-wrapping a long pasted URL into a one-character column.
           hasCur
-            ? h(Text, null, before, h(Text, { inverse: true }, curCh), after)
-            : h(Text, null, ln.text || ' '));
+            ? h(Text, { wrap: 'truncate' }, before, h(Text, { inverse: true }, curCh), after)
+            : h(Text, { wrap: 'truncate' }, ln.text || ' '));
       });
 
   const suggestBar = slashSuggestions.length
@@ -1143,9 +1240,9 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const promptBox = h(Box, { width: panelW, flexDirection: 'column', borderStyle: 'round', borderColor: focus === 'prompt' ? AGENT_COLOR[target.agent] : 'gray', paddingX: 1, marginTop: 1, alignItems: 'flex-start' },
     ...promptRowsRendered);
 
-  const showHeaderLogo = (wantLogo = true) => wantLogo && spans[0][0] > LOGO[0].length + 3;
+  const showHeaderLogo = (wantLogo = true) => wantLogo && spans[0][0] > LOGO[0].length + MARK_W + 5;
   const header = (wantLogo = true) => h(Box, { justifyContent: 'space-between', width: panelW },
-    showHeaderLogo(wantLogo) ? h(Logo) : h(Box),
+    showHeaderLogo(wantLogo) ? h(Logo, { agent: conv.current.running?.agent || target.agent }) : h(Box),
     h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
       chipBar,
       h(Text, { dimColor: true }, route ? `set by route: ${route.name}` : Object.keys(override).length ? 'set by you' : last ? 'kept from this chat' : 'from ~/.hydra/config.json'),
@@ -1167,16 +1264,20 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
 
     const blankPad = Math.max(0, chatHeight - shown.length);
     const chatTopY = 4 + menuBoxRows + blankPad;
-    shown.forEach((l, i) => rowMap.set(chatTopY + i, { text: l.text || '', x: panelX }));
+    // Every chat line, keyed by content row (screen row at scroll 0), so a drag can copy lines scrolled off screen.
+    fullChatLines.forEach((l, i) => rowMap.set(chatTopY + i - startIdx - effScroll, { ...l, text: l.text || '', x: panelX }));
     const promptStartRow = 4 + menuBoxRows + chatHeight + suggestRows + 2;
+    const promptCopy = new Map();
     visiblePromptLines.forEach((ln, i) => {
-      rowMap.set(promptStartRow + i, { text: ln.text || '', x: panelX + 4 });
+      promptCopy.set(promptStartRow + i, { text: ln.text || '', x: panelX + 4, join: promptScroll + i > 0 && ln.start === wrappedPrompt.lines[promptScroll + i - 1].end });
       promptRowMap.set(promptStartRow + i, { line: ln, x: panelX + 4 });
     });
-    screenMapRef.current = { rows: rowMap, promptRows: promptRowMap };
+    screenMapRef.current = { rows: rowMap, promptRows: promptRowMap, promptCopy };
 
-    const selSpanFor = (y, rowX, len) => {
-      if (!normSel || y < normSel.y1 || y > normSel.y2) return null;
+    const selSpanFor = (screenY, rowX, len) => {
+      if (normSel?.area !== 'chat') return null;
+      const y = screenY - effScroll;
+      if (y < normSel.y1 || y > normSel.y2) return null;
       const a = y === normSel.y1 ? Math.max(0, normSel.x1 - rowX) : 0;
       const b = y === normSel.y2 ? Math.max(0, normSel.x2 - rowX + 1) : len;
       return b > a ? [a, b] : null;
@@ -1199,7 +1300,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
         toast || (effScroll > 0 ? `↑ ${effScroll} lines up · wheel / PgDn / End for latest  ·  ${nextLine()}` : nextLine())),
       h(Text, { dimColor: true, wrap: 'truncate' },
         focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · type to filter · ←→ Enter Esc`
-          : `Enter send · Shift/Alt+Enter newline · Wheel/PgUp scroll · Drag/Ctrl+Y copy · /effort /model /help · Esc ${busy ? 'stop' : 'home'}`));
+          : `Enter send · Shift/Alt+Enter newline · Wheel/PgUp scroll · Drag/Ctrl+Y copy · /effort /model /help · ${busy ? '/stop stops' : 'Esc home'}`));
   }
 
   const usageRows = AGENTS.reduce((n, a) => n + listAccounts(a, cfg).length, 0);
@@ -1211,11 +1312,12 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const emblemRows = emblem ? (smallEmblem ? EMBLEM_SMALL.none.length : EMBLEM.none.length) + 1 : 0;
 
   const promptHomeStartY = 4 + menuBoxRows + emblemRows + suggestRows + 2;
+  const promptCopy = new Map();
   visiblePromptLines.forEach((ln, i) => {
-    rowMap.set(promptHomeStartY + i, { text: ln.text || '', x: panelX + 4 });
+    promptCopy.set(promptHomeStartY + i, { text: ln.text || '', x: panelX + 4, join: promptScroll + i > 0 && ln.start === wrappedPrompt.lines[promptScroll + i - 1].end });
     promptRowMap.set(promptHomeStartY + i, { line: ln, x: panelX + 4 });
   });
-  screenMapRef.current = { rows: rowMap, promptRows: promptRowMap };
+  screenMapRef.current = { rows: rowMap, promptRows: promptRowMap, promptCopy };
 
   const panel = h(Box, { flexDirection: 'column', width: panelW },
     header(!emblem),

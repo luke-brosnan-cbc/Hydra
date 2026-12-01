@@ -86,9 +86,30 @@ function extractText(content) {
 }
 
 // Harness-injected text, not something the user typed.
+const CLAUDE_HARNESS_RE = /<(?:system-reminder|local-command-[^>\s]+|command-name|command-message|command-args|user-prompt-submit-hook)[^>]*>[\s\S]*?<\/(?:system-reminder|local-command-[^>\s]+|command-name|command-message|command-args|user-prompt-submit-hook)>/g;
 function cleanClaudeText(text) {
-  const t = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
-  return t.startsWith('<') ? '' : t;
+  const t = text.replace(CLAUDE_HARNESS_RE, '').trim();
+  return /^<(?:local-command|command-|system-reminder)/.test(t) ? '' : t;
+}
+
+const shortDetail = (v) => {
+  const s = String(v ?? '').replace(/^"|"$/g, '').replace(/\s+/g, ' ').trim();
+  return s.length > 90 ? `${s.slice(0, 89)}…` : s;
+};
+
+const AGY_TOOLS = {
+  run_command: 'Run', read_file: 'Read', view_file: 'Read', edit_file: 'Edit', replace_file_content: 'Edit',
+  multi_replace_file_content: 'Edit', sed_file: 'Edit', write_file: 'Write', write_to_file: 'Write',
+  grep_search: 'Grep', find_by_name: 'Find', list_dir: 'LS', search_web: 'Web', read_url_content: 'Web',
+  invoke_subagent: 'Subagent', manage_subagents: 'Subagent', manage_task: 'Task', update_steps: 'Plan',
+};
+
+function extractToolDetail(input = {}) {
+  return shortDetail(
+    input.command ?? input.cmd ?? input.CommandLine ?? input.file_path ?? input.Path ?? input.TargetFile ??
+    input.DirectoryPath ?? input.SearchPath ?? input.path ?? input.pattern ?? input.Pattern ??
+    input.Query ?? input.query ?? input.url ?? input.Url ?? input.toolSummary ?? input.description ?? '',
+  );
 }
 
 // Context used / window, as a percentage with one decimal.
@@ -112,6 +133,7 @@ export function parseClaudeSession(filePath) {
   let updatedAt = '';
   let tokens = 0;
   const messages = [];
+  const entries = [];
   const filesTouched = new Set();
 
   for (const row of rows) {
@@ -121,13 +143,22 @@ export function parseClaudeSession(filePath) {
 
     if (row.type === 'user' && row.message && !row.isMeta) {
       const text = cleanClaudeText(extractText(row.message.content));
-      if (text) messages.push({ role: 'user', text, timestamp: row.timestamp || '' });
+      if (text) {
+        messages.push({ role: 'user', text, timestamp: row.timestamp || '' });
+        entries.push({ kind: 'user', text });
+      }
     } else if (row.type === 'assistant' && row.message) {
       const text = extractText(row.message.content).trim();
-      if (text) messages.push({ role: 'assistant', text, timestamp: row.timestamp || '' });
+      if (text) {
+        messages.push({ role: 'assistant', text, timestamp: row.timestamp || '' });
+        entries.push({ kind: 'text', text, agent: 'claude' });
+      }
       for (const part of Array.isArray(row.message.content) ? row.message.content : []) {
-        if (part?.type === 'tool_use' && part.input?.file_path && ['Edit', 'Write', 'NotebookEdit'].includes(part.name)) {
-          filesTouched.add(part.input.file_path);
+        if (part?.type === 'tool_use') {
+          entries.push({ kind: 'tool', tool: part.name || 'tool', detail: extractToolDetail(part.input || {}), agent: 'claude' });
+          if (part.input?.file_path && ['Edit', 'Write', 'NotebookEdit'].includes(part.name)) {
+            filesTouched.add(part.input.file_path);
+          }
         }
       }
       const u = row.message.usage;
@@ -159,6 +190,7 @@ export function parseClaudeSession(filePath) {
     contextWindow,
     pct,
     messages,
+    entries,
     filesTouched: [...filesTouched],
   };
 }
@@ -171,6 +203,7 @@ export function parseCodexSession(filePath) {
   let tokens = 0;
   let contextWindow = DEFAULT_WINDOWS.codex;
   const messages = [];
+  const entries = [];
 
   for (const row of rows) {
     if (row.timestamp) updatedAt = row.timestamp;
@@ -181,10 +214,18 @@ export function parseCodexSession(filePath) {
       const role = row.payload.role;
       const text = extractText(row.payload.content).trim();
       // Skip developer/system prompts and the AGENTS.md / context blocks Codex injects as user turns.
-      const injected = role === 'user' && (text.startsWith('<') || text.startsWith('# AGENTS.md instructions'));
+      const injected = role === 'user' && (/^<(?:environment_context|permissions|turn_aborted|user_instructions|INSTRUCTIONS)/i.test(text) || text.startsWith('# AGENTS.md instructions'));
       if (text && (role === 'user' || role === 'assistant') && !injected) {
         messages.push({ role, text, timestamp: row.timestamp || '' });
+        entries.push(role === 'user' ? { kind: 'user', text } : { kind: 'text', text, agent: 'codex' });
       }
+    } else if (row.type === 'response_item' && (row.payload?.type === 'function_call' || row.payload?.type === 'custom_tool_call')) {
+      const name = row.payload.name || 'shell';
+      let args = row.payload.arguments ?? row.payload.input ?? {};
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args); } catch { args = { command: args }; }
+      }
+      entries.push({ kind: 'tool', tool: /patch/i.test(name) ? 'edit' : /cmd|command|shell/i.test(name) ? 'shell' : name, detail: extractToolDetail(args), agent: 'codex' });
     } else if (row.type === 'event_msg' && row.payload?.type === 'token_count') {
       const info = row.payload.info;
       if (info?.last_token_usage?.total_tokens) {
@@ -209,27 +250,57 @@ export function parseCodexSession(filePath) {
     contextWindow,
     pct: pctOf(tokens, contextWindow),
     messages,
+    entries,
   };
 }
 
+function resolveAgyTranscript(filePath) {
+  if (path.basename(filePath) === 'transcript.jsonl') {
+    const full = path.join(path.dirname(filePath), 'transcript_full.jsonl');
+    if (fs.existsSync(full)) return full;
+  }
+  return filePath;
+}
+
 export function parseAgySession(filePath) {
-  const rows = safeJsonLines(filePath);
-  const parts = filePath.split(path.sep);
+  const actualPath = resolveAgyTranscript(filePath);
+  const rows = safeJsonLines(actualPath);
+  const parts = actualPath.split(path.sep);
   const brainIdx = parts.lastIndexOf('brain');
-  const id = brainIdx >= 0 && parts[brainIdx + 1] ? parts[brainIdx + 1] : path.basename(path.dirname(filePath));
+  const id = brainIdx >= 0 && parts[brainIdx + 1] ? parts[brainIdx + 1] : path.basename(path.dirname(actualPath));
   let updatedAt = '';
+  let cwd = '';
   let tokens = 0;
   const messages = [];
+  const entries = [];
+  const filesTouched = new Set();
 
   for (const row of rows) {
     if (row.created_at) updatedAt = row.created_at;
     if (row.source === 'USER_EXPLICIT' && row.type === 'USER_INPUT' && row.content) {
       const raw = String(row.content);
+      if (!cwd) cwd = raw.match(/Command Working Directory:\s*(.+)/)?.[1]?.trim() || '';
       const text = (raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] ?? raw).trim();
-      messages.push({ role: 'user', text, timestamp: row.created_at || '' });
+      if (text) {
+        messages.push({ role: 'user', text, timestamp: row.created_at || '' });
+        entries.push({ kind: 'user', text });
+      }
     } else if (row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE') {
       if (row.content) {
-        messages.push({ role: 'assistant', text: String(row.content).trim(), timestamp: row.created_at || '' });
+        const text = String(row.content).trim();
+        if (text) {
+          messages.push({ role: 'assistant', text, timestamp: row.created_at || '' });
+          entries.push({ kind: 'text', text, agent: 'agy' });
+        }
+      }
+      for (const tc of Array.isArray(row.tool_calls) ? row.tool_calls : []) {
+        const rawName = tc?.name || 'tool';
+        const args = tc?.args || {};
+        const name = AGY_TOOLS[rawName] || rawName;
+        const detail = extractToolDetail(args);
+        entries.push({ kind: 'tool', tool: name, detail, agent: 'agy' });
+        const fp = String(args.Path ?? args.TargetFile ?? '').replace(/^"|"$/g, '');
+        if (fp && (name === 'Edit' || name === 'Write')) filesTouched.add(fp);
       }
       const total = (row.input_tokens || 0) + (row.cache_read_tokens || 0) + (row.output_tokens || 0);
       if (total > 0) tokens = total;
@@ -240,38 +311,41 @@ export function parseAgySession(filePath) {
   return {
     id,
     provider: 'agy',
-    filePath,
-    cwd: '',
+    filePath: actualPath,
+    cwd,
     updatedAt,
     title: titleOf(messages, id),
     tokens,
     contextWindow,
     pct: pctOf(tokens, contextWindow),
     messages,
+    entries,
+    filesTouched: [...filesTouched],
   };
 }
 
 const SESSION_CACHE = new Map();
 
 export function parseSession(filePath, provider) {
-  const cacheKey = `${provider}:${filePath}`;
+  const actual = provider === 'agy' ? resolveAgyTranscript(filePath) : filePath;
+  const cacheKey = `${provider}:${actual}`;
   try {
-    const st = fs.statSync(filePath);
+    const st = fs.statSync(actual);
     const hit = SESSION_CACHE.get(cacheKey);
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.session;
     const session =
-      provider === 'claude' ? parseClaudeSession(filePath)
-      : provider === 'codex' ? parseCodexSession(filePath)
-      : provider === 'agy' ? parseAgySession(filePath)
+      provider === 'claude' ? parseClaudeSession(actual)
+      : provider === 'codex' ? parseCodexSession(actual)
+      : provider === 'agy' ? parseAgySession(actual)
       : (() => { throw new Error(`Unknown provider: ${provider}`); })();
     if (SESSION_CACHE.size > 2000) SESSION_CACHE.clear();
     SESSION_CACHE.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, session });
     return session;
   } catch (err) {
     if (/Unknown provider/.test(err.message)) throw err;
-    if (provider === 'claude') return parseClaudeSession(filePath);
-    if (provider === 'codex') return parseCodexSession(filePath);
-    if (provider === 'agy') return parseAgySession(filePath);
+    if (provider === 'claude') return parseClaudeSession(actual);
+    if (provider === 'codex') return parseCodexSession(actual);
+    if (provider === 'agy') return parseAgySession(actual);
     throw err;
   }
 }
@@ -289,8 +363,12 @@ export function listSessionFiles({ provider, roots = getDefaultRoots(), limit = 
         continue;
       }
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const candidate = path.join(dir, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
-        if (entry.isDirectory() && fs.existsSync(candidate)) add(p, account, candidate);
+        if (!entry.isDirectory()) continue;
+        const logs = path.join(dir, entry.name, '.system_generated', 'logs');
+        const full = path.join(logs, 'transcript_full.jsonl');
+        const compact = path.join(logs, 'transcript.jsonl');
+        const candidate = fs.existsSync(full) ? full : compact;
+        if (fs.existsSync(candidate)) add(p, account, candidate);
       }
     }
   }
