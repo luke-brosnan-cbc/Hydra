@@ -102,9 +102,33 @@ export function loadOf(usage, nowSec = Date.now() / 1000) {
 }
 
 // The account with the most room left. Skips accounts at or above `ceiling` unless all of them are.
+const WINDOW_SECS = { '5h': 5 * 3600, '7d': 7 * 86400, '30d': 30 * 86400 };
+
+// When each window hits 100% at its average burn rate so far, if that comes before its reset.
+// Returns the soonest { label, fullAt, resetsAt } or null.
+// shortcut: average rate since the window opened; keep recent samples if bursts make this jumpy.
+export function forecast(usage, nowSec = Date.now() / 1000) {
+  let soonest = null;
+  for (const w of usage?.windows || []) {
+    const len = WINDOW_SECS[w.label];
+    if (!len || !w.resetsAt || w.resetsAt < nowSec || w.usedPct >= 100 || w.usedPct < 5) continue;
+    const elapsed = nowSec - (w.resetsAt - len);
+    if (elapsed < len * 0.05) continue; // too early in the window to judge
+    const fullAt = nowSec + ((100 - w.usedPct) * elapsed) / w.usedPct;
+    if (fullAt < w.resetsAt && (!soonest || fullAt < soonest.fullAt)) soonest = { label: w.label, fullAt, resetsAt: w.resetsAt };
+  }
+  return soonest;
+}
+
 export function pickAccount(agent, { cfg = loadConfig(), ceiling = 90, usageOf = (a) => readUsage(agent, a, { cfg }) } = {}) {
+  const now = Date.now() / 1000;
   const ranked = listAccounts(agent, cfg)
-    .map((account) => ({ account, load: loadOf(usageOf(account)) }))
+    .map((account) => {
+      const u = usageOf(account);
+      // An account due to hit a limit within 30 minutes counts as full, so new work goes elsewhere first.
+      const soon = forecast(u, now);
+      return { account, load: soon && soon.fullAt - now < 1800 ? Math.max(loadOf(u, now), ceiling) : loadOf(u, now) };
+    })
     .sort((a, b) => a.load - b.load);
   return (ranked.find((r) => r.load < ceiling) || ranked[0]).account;
 }

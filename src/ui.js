@@ -6,7 +6,7 @@ import { AGENTS, loadConfig, listAccounts, findBoundProfile, modelLabel, refresh
 import { runTurn, handoffPrompt, transcriptText, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError, gitState, doctorReport } from './chat.js';
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
-import { pickAccount, readUsage } from './usage.js';
+import { pickAccount, readUsage, forecast } from './usage.js';
 import { listSessions } from './adapters.js';
 import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
@@ -284,7 +284,6 @@ const fmtReset = (epochS) => {
   return m <= 0 ? 'reset' : m < 60 ? `resets in ${m}m` : m < 2880 ? `resets in ${Math.floor(m / 60)}h ${m % 60}m` : `resets in ${Math.round(m / 1440)}d`;
 };
 
-// Markdown usage table for /usage: every agent and account, with bars and reset times.
 const EDIT_TOOLS = /^(edit|write|multiedit|notebookedit|apply_patch)$/i;
 // "done in 42s · 12 tool calls · edited 3 files: a.js, b.js, c.js · plan 4/5"
 export function turnSummary(entries, { secs = 0, todos = null } = {}) {
@@ -308,6 +307,12 @@ function todoLines(todos) {
   }).concat(todos.length > 8 ? [{ text: `   … ${todos.length - 8} more`, dim: true }] : []);
 }
 
+const inMins = (epochS) => {
+  const m = Math.max(1, Math.round((epochS * 1000 - Date.now()) / 60000));
+  return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${m % 60}m`;
+};
+
+// Markdown usage table for /usage: every agent and account, with bars, reset times and a forecast.
 export function usageReport(cfg) {
   const bar = (pct) => `${'█'.repeat(Math.round(pct / 10))}${'░'.repeat(10 - Math.round(pct / 10))}`;
   const now = Date.now() / 1000;
@@ -324,7 +329,8 @@ export function usageReport(cfg) {
         const pct = w.resetsAt && w.resetsAt < now ? 0 : Math.min(100, Math.round(w.usedPct));
         return `${w.label} \`${bar(pct)}\` ${pct}%${w.resetsAt ? ` (${fmtReset(w.resetsAt)})` : ''}`;
       });
-      lines.push(`- ${name}: ${wins.join(' · ')}`);
+      const f = forecast(u, now);
+      lines.push(`- ${name}: ${wins.join(' · ')}${f ? ` · ⚠ ${f.label} full in about ${inMins(f.fullAt)} at this rate` : ''}`);
     }
   }
   return lines.join('\n');
@@ -428,6 +434,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   }, [sessions, chatOn, find]);
 
   const picks = useMemo(() => ({}), [cfg]);
+  const warned = useMemo(() => new Set(), []);
   const pick = (agent) => (picks[agent] ??= pickAccount(agent, { cfg }));
   const last = conv.current.last;
   const keep = last && (!override.agent || override.agent === last.agent) ? { agent: last.agent, model: last.model, effort: last.effort } : {};
@@ -610,6 +617,13 @@ ${note}` : ran.length ? `${text}
         } catch (err) {
           c.entries.push({ kind: 'error', text: err.message });
         }
+      }
+      // Warn once per window when this account is on track to hit its limit within the hour.
+      const soon = forecast(readUsage(t.agent, t.account, { cfg }));
+      const warnKey = soon && `${t.agent}/${t.account}/${soon.label}/${soon.resetsAt}`;
+      if (soon && soon.fullAt - Date.now() / 1000 < 3600 && !warned.has(warnKey)) {
+        warned.add(warnKey);
+        c.entries.push({ kind: 'notice', text: `${t.agent} · ${t.account === 'default' ? 'main' : t.account} is on track to hit its ${soon.label} limit in about ${inMins(soon.fullAt)} (${fmtReset(soon.resetsAt)}). In auto mode Hydra moves new work to another account first.` });
       }
       refreshNote();
       save();

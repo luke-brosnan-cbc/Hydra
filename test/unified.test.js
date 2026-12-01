@@ -819,3 +819,21 @@ test('progress: plans from Claude and Codex, and a one-line turn summary', async
   ], { secs: 75, todos: [{ status: 'done' }, { status: 'todo' }] });
   assert.equal(s, 'done in 1m 15s · 3 tool calls · edited 2 files: a.js, b.js · plan 1/2');
 });
+
+test('usage forecast: when a window fills at its average rate, and auto skips an account about to fill', async () => {
+  const { forecast } = await import('../src/usage.js');
+  const now = 1_000_000;
+  // 5h window opened 3h ago, at 60%: the other 40% takes 2h, which is when it resets anyway.
+  assert.equal(forecast({ windows: [{ label: '5h', usedPct: 60, resetsAt: now + 7200 }] }, now), null);
+  // 75% after 3h: 25% more takes 1h, before the reset in 2h.
+  const f = forecast({ windows: [{ label: '5h', usedPct: 75, resetsAt: now + 7200 }] }, now);
+  assert.equal(Math.round(f.fullAt - now), 3600);
+  assert.equal(forecast({ windows: [{ label: '5h', usedPct: 50, resetsAt: now + 7200 }] }, now), null, 'slow burn');
+  const soon = Date.now() / 1000;
+  const usage = { default: { windows: [{ label: '5h', usedPct: 80, resetsAt: soon + 3600 }] }, work: { windows: [{ label: '5h', usedPct: 85, resetsAt: soon + 600 }] } };
+  const cfg = { profiles: { claude: { work: '/x' } } };
+  // default: 80% after 4h, fills in 1h, exactly at reset: fine. work: 85% but resets in 10 min, never fills.
+  assert.equal(pickAccount('claude', { cfg, usageOf: (a) => usage[a] }), 'default');
+  usage.default.windows[0] = { label: '5h', usedPct: 88, resetsAt: soon + 9000 }; // fills in ~20 min
+  assert.equal(pickAccount('claude', { cfg, usageOf: (a) => usage[a] }), 'work');
+});
