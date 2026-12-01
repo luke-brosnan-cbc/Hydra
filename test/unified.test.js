@@ -11,7 +11,7 @@ import { loadOf, pickAccount, codexUsageFrom } from '../src/usage.js';
 import { buildLaunch, resolveSwitch, supervise, requestSwitch } from '../src/launch.js';
 import { loadConfig } from '../src/profiles.js';
 import { routeHint, promptNudge, statusline } from '../src/hooks.js';
-import { Home, parseMouse, chipColumns } from '../src/ui.js';
+import { Home, parseMouse, chipColumns, isNewlineKey } from '../src/ui.js';
 
 const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-test-'));
 process.env.HYDRA_HOME = mkTmp(); // keep saved chats and usage files out of the real ~/.hydra
@@ -436,5 +436,44 @@ test('a retry after partial work names what already ran; a short chat writes no 
   assert.match(calls[1], /already run: Edit src\/a\.js\. Check git diff/);
   assert.doesNotMatch(calls[0], /already run/);
   assert.equal(notes, 0);
+  ui.unmount();
+});
+
+test('Shift+Enter and Alt+Enter insert newlines and Left/Right edits at cursor', async () => {
+  assert.equal(isNewlineKey('\n', { return: false }), true);
+  assert.equal(isNewlineKey('\r', { return: false }), true); // Alt+Enter (\x1b\r)
+  assert.equal(isNewlineKey('[13;2u', { return: false }), true); // Shift+Enter CSI u
+  assert.equal(isNewlineKey('[27;2;13~', { return: false }), true); // Shift+Enter modifyOtherKeys
+  assert.equal(isNewlineKey('\r', { return: true }), false); // plain Enter submits
+
+  const cfg = loadConfig(mkTmp());
+  cfg.routes = [];
+  const sent = [];
+  const { EventEmitter } = await import('node:events');
+  const run = (_t, opts) => {
+    sent.push(opts.prompt);
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    setTimeout(() => turn.emit('event', { done: true }), 5);
+    return turn;
+  };
+  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], run }));
+  const tick = () => new Promise((r) => setTimeout(r, 40));
+  await tick();
+  for (const ch of 'hllo') ui.stdin.write(ch);
+  ui.stdin.write('\x1b[D'); // LeftArrow -> before 'l'
+  ui.stdin.write('\x1b[D');
+  ui.stdin.write('\x1b[D');
+  ui.stdin.write('e');
+  ui.stdin.write('\x1b[5~'); // no-op; move to end with Ctrl+E
+  ui.stdin.write('\x05');
+  ui.stdin.write('\x1b[27;2;13~'); // Shift+Enter
+  for (const ch of 'world') ui.stdin.write(ch);
+  ui.stdin.write('\x1b\r'); // Alt+Enter
+  ui.stdin.write('!');
+  await tick();
+  assert.equal(sent.length, 0);
+  ui.stdin.write('\r'); // plain Enter submits
+  for (let i = 0; i < 15 && sent.length === 0; i++) await tick();
+  assert.equal(sent[0], 'hello\nworld\n!');
   ui.unmount();
 });

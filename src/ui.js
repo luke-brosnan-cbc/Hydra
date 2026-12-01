@@ -29,6 +29,14 @@ export function parseMouse(input) {
   return [...input.matchAll(MOUSE_RE)].map((m) => ({ button: Number(m[1]), x: Number(m[2]), y: Number(m[3]), press: m[4] === 'M' }));
 }
 
+// Shift+Enter, Alt+Enter, or Ctrl+J inserts a newline instead of submitting.
+export function isNewlineKey(input, key) {
+  if (input === '\n') return true;
+  if (key.return && (key.shift || key.meta)) return true;
+  if (input === '\r' && !key.return) return true; // Alt+Enter (\x1b\r) after Ink strips ESC
+  return /^\[(?:13;[23](?:;13)?u|27;[23];13~)$/.test(input);
+}
+
 // What each picker sets, shown above its menu and in the footer while it has focus.
 export const CHIP_HELP = {
   agent: 'agent: who answers (claude, codex or agy)',
@@ -77,9 +85,10 @@ export function Hydra({ active, small = false }) {
   const art = set[active] || set.none;
   const [t, setT] = useState(0);
   useEffect(() => {
+    if (active && t >= art.length) return undefined;
     const id = setInterval(() => setT((v) => v + 1), 90);
     return () => clearInterval(id);
-  }, []);
+  }, [active, t >= art.length]);
   const rise = Math.min(t, art.length);
   const lines = art.map((line, y) => {
     if (y < art.length - rise) return h(Text, { key: y }, ' ');
@@ -133,8 +142,13 @@ export function chatLines(entries, width) {
     for (const raw of text.split('\n')) {
       let s = raw;
       do {
-        out.push({ text: indent + s.slice(0, w), ...style });
-        s = s.slice(w);
+        let cut = w;
+        if (s.length > w) {
+          const sp = s.lastIndexOf(' ', w);
+          if (sp > 0) cut = sp;
+        }
+        out.push({ text: indent + s.slice(0, cut), ...style });
+        s = cut < w && s[cut] === ' ' ? s.slice(cut + 1) : s.slice(cut);
       } while (s.length);
     }
   };
@@ -176,7 +190,8 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
   const emblemW = columns >= EMBLEM_W + 2 + PANEL_MIN + 8 ? EMBLEM_W : columns >= SMALL_W + 2 + PANEL_MIN ? SMALL_W : 0;
   const big = emblemW > 0;
   const menuTop = (big ? 3 : LOGO.length) + 3; // first menu item row, below the menu's top border and help line
-  const [prompt, setPrompt] = useState('');
+  const [{ text: prompt, pos: cursor }, setInput] = useState({ text: '', pos: 0 });
+  const setPrompt = (v) => setInput({ text: v, pos: v.length });
   const [override, setOverride] = useState({});
   const [focus, setFocus] = useState('prompt'); // prompt | chips | menu | sessions
   const [chip, setChip] = useState(0);
@@ -277,10 +292,11 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       if (e.error) c.entries.push({ kind: 'error', text: e.error });
       if (e.context) {
         const pct = (100 * e.context) / (e.window || contextWindow(t, e.context));
+        c.ctxPct = Math.round(pct);
         // Never compact: past the threshold, the next message starts a fresh session with the conversation so far.
         if (pct >= Number(process.env.HYDRA_THRESHOLD || 70) && !c.fresh) {
           c.fresh = true;
-          c.entries.push({ kind: 'notice', text: `context ${Math.round(pct)}%: the next message starts a fresh session with this conversation` });
+          c.entries.push({ kind: 'notice', text: `context ${c.ctxPct}%: the next message starts a fresh session with this conversation` });
         }
       }
       if (e.done) end();
@@ -413,16 +429,23 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       if (key.pageDown) return setScroll((v) => Math.max(0, v - 10));
     } else {
       if (key.escape) return finish(null);
-      if (key.downArrow && recent.length) return setFocus('sessions');
+      if (key.downArrow && recent.length && !prompt.includes('\n')) return setFocus('sessions');
     }
     if (key.tab) return setFocus('chips');
     if (key.ctrl && input === 'r') return setOverride({});
     if (key.ctrl && input === 'u') return setPrompt('');
+    if (key.ctrl && input === 'a') return setInput(({ text }) => ({ text, pos: 0 }));
+    if (key.ctrl && input === 'e') return setInput(({ text }) => ({ text, pos: text.length }));
+    if (key.leftArrow) return setInput(({ text, pos }) => ({ text, pos: Math.max(0, pos - 1) }));
+    if (key.rightArrow) return setInput(({ text, pos }) => ({ text, pos: Math.min(text.length, pos + 1) }));
     if (chatOn && key.ctrl && input === 'o') {
       // Show the handover note the next agent would get.
       c.entries.push({ kind: 'notice', text: c.note ? `Handover note:\n${c.note}` : 'No handover note yet. It starts once the chat is too long to hand over whole.' });
       setScroll(0);
       return rerender();
+    }
+    if (isNewlineKey(input, key)) {
+      return setInput(({ text, pos }) => ({ text: text.slice(0, pos) + '\n' + text.slice(pos), pos: pos + 1 }));
     }
     if (key.return) {
       // /resume [words]: go home and list every matching chat and session, from all agents, accounts and machines.
@@ -438,8 +461,12 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       if (prompt.trim()) send(prompt.trim());
       return;
     }
-    if (key.backspace || key.delete) return setPrompt((p) => p.slice(0, -1));
-    if (input && !key.ctrl && !key.meta) setPrompt((p) => p + input);
+    if (key.backspace) return setInput(({ text, pos }) => (pos > 0 ? { text: text.slice(0, pos - 1) + text.slice(pos), pos: pos - 1 } : { text, pos }));
+    if (key.delete) return setInput(({ text, pos }) => (pos < text.length ? { text: text.slice(0, pos) + text.slice(pos + 1), pos } : { text, pos }));
+    if (input && !key.ctrl && !key.meta) {
+      const clean = input.replace(/\r\n?/g, '\n');
+      setInput(({ text, pos }) => ({ text: text.slice(0, pos) + clean + text.slice(pos), pos: pos + clean.length }));
+    }
   });
 
   const chipBar = h(Box, null, labels.map((l, i) => {
@@ -463,13 +490,24 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       ? (c.last.account === t.account ? 'resume session' : `move session from ${c.last.account}`)
       : !c.entries.some((e) => e.kind === 'user') ? 'new session'
       : c.note ? 'new session · handoff note + recent messages' : 'new session · the chat so far';
-    return `Next: ${t.agent} · ${t.account} · ${how}`;
+    const ctx = c.ctxPct != null ? ` · ctx ${c.ctxPct}%` : '';
+    return `Next: ${t.agent} · ${t.account} · ${how}${ctx}`;
   };
   const busy = Boolean(conv.current.turn);
-  const promptBox = h(Box, { borderStyle: 'round', borderColor: focus === 'prompt' ? AGENT_COLOR[target.agent] : 'gray', paddingX: 1, marginTop: 1 },
-    h(Text, { color: AGENT_COLOR[target.agent] }, '❯ '),
-    prompt ? h(Text, null, prompt) : h(Text, { dimColor: true }, chatOn ? (busy ? `${conv.current.last?.agent || target.agent} is working… Esc stops it` : 'Message') : 'Describe a task, or press Enter to start empty'),
-    focus === 'prompt' && h(Text, { inverse: true }, ' '));
+  const placeholder = chatOn ? (busy ? `${conv.current.last?.agent || target.agent} is working… Esc stops it` : 'Message') : 'Describe a task, or press Enter to start empty';
+  const before = prompt.slice(0, cursor);
+  const at = prompt[cursor];
+  const after = prompt.slice(cursor + 1);
+  const promptContent = !prompt
+    ? h(Text, null, focus === 'prompt' ? h(Text, { inverse: true }, ' ') : null, h(Text, { dimColor: true }, placeholder))
+    : focus !== 'prompt'
+      ? h(Text, null, prompt)
+      : at === '\n'
+        ? h(Text, null, before, h(Text, { inverse: true }, ' '), '\n', after)
+        : h(Text, null, before, h(Text, { inverse: true }, at ?? ' '), after);
+  const promptBox = h(Box, { borderStyle: 'round', borderColor: focus === 'prompt' ? AGENT_COLOR[target.agent] : 'gray', paddingX: 1, marginTop: 1, justifyContent: 'flex-start', alignItems: 'flex-start' },
+    h(Box, { flexShrink: 0 }, h(Text, { color: AGENT_COLOR[target.agent] }, '❯ ')),
+    h(Box, { flexGrow: 1, flexDirection: 'column', alignItems: 'flex-start' }, promptContent));
   const header = h(Box, { justifyContent: 'space-between' },
     big ? h(Box) : h(Logo),
     h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
@@ -478,11 +516,12 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       h(Text, { dimColor: true }, cwd)));
 
   if (chatOn) {
-    // Header 3 rows, prompt box 4, next line 1, footer 2, plus 1 spare. The transcript gets the rest.
+    // Header 3 rows, prompt box 4 (+ extra lines), next line 1, footer 2, plus 1 spare. The transcript gets the rest.
     const menuH = focus === 'menu' ? options(CHIPS[chip]).length + 3 : 0;
-    const height = Math.max(3, (stdout?.rows || 30) - 11 - menuH);
+    const extraPrompt = Math.min(6, prompt.split('\n').length - 1);
+    const height = Math.max(3, (stdout?.rows || 30) - 11 - menuH - extraPrompt);
     const lines = chatLines(conv.current.entries, panelW);
-    const end = Math.max(0, lines.length - scroll);
+    const end = Math.max(Math.min(height, lines.length), lines.length - scroll);
     const shown = lines.slice(Math.max(0, end - height), end);
     const panelChat = h(Box, { flexDirection: 'column', width: panelW },
       header,
@@ -494,7 +533,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       h(Text, { dimColor: true, wrap: 'truncate' }, nextLine()),
       h(Text, { dimColor: true, wrap: 'truncate' },
         focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
-          : `Enter send · /resume all chats · Tab pickers · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'} · Ctrl+C quit`));
+          : `Enter send · Shift+Enter newline · /resume all · Tab pickers · PgUp/PgDn scroll · Ctrl+O note · Esc ${busy ? 'stop' : 'home'}`));
     const active = conv.current.turn ? conv.current.last?.agent : null;
     return h(Box, { paddingX: 1, width: columns },
       big && h(Hydra, { active: override.agent || route?.agent || active || target.agent, small: emblemW === SMALL_W }),
@@ -520,7 +559,7 @@ export function Home({ cfg = loadConfig(), cwd = process.cwd(), sessions = null,
       h(Text, { dimColor: true },
         focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Esc back'
           : focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · ←→ Enter Esc`
-          : 'Enter start · Tab or click the pickers top right to choose who answers · ↓ sessions · /resume all · Ctrl+R reset · Esc quit')));
+          : 'Enter start · Shift+Enter newline · Tab pickers · ↓ sessions · /resume all · Ctrl+R reset · Esc quit')));
   return h(Box, { paddingX: 1, width: columns },
     big && h(Hydra, { active: override.agent || route?.agent || null, small: emblemW === SMALL_W }),
     panel);
@@ -531,12 +570,13 @@ export async function runHome(props = {}) {
   let result = null;
   const pullError = pullChats(); // chats from other machines
   const tty = process.stdout.isTTY;
-  if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1000h\x1b[?1006h');
+  // Leave mouse reporting off so native terminal highlight/copy works; enable modifyOtherKeys for Shift/Alt+Enter.
+  if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[>4;1m');
   const app = render(h(Home, { ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
   try {
     await app.waitUntilExit();
   } finally {
-    if (tty) process.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?1049l');
+    if (tty) process.stdout.write('\x1b[>4;0m\x1b[?1049l');
   }
   if (pullError) console.error(pullError);
   pushChats(chatsDir(), { wait: true });
