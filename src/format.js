@@ -84,7 +84,9 @@ export function editPrompt({ text, cur }, input, key = {}) {
 
 // Normalizes Kitty CSI-u, xterm modifyOtherKeys, and ANSI navigation sequences that Ink's parser misses.
 export function decodeKey(input = '', key = {}) {
-  const s = input.startsWith('\x1b') ? input.slice(1) : input;
+  // Ink passes '' for keys like Ctrl+Home; key.raw holds the bytes it dropped.
+  const src = input || (key.ctrl || key.meta ? key.raw || '' : '');
+  const s = src.startsWith('\x1b') ? src.slice(1) : src;
   if (isNewlineKey(input, key)) return { kind: 'newline' };
 
   const csiU = /^\[(\d+)(?:;(\d+)(?::\d+)?)?u$/.exec(s);
@@ -616,14 +618,21 @@ export function parseSlashCommand(prompt) {
   return { cmd: canonical, arg: (m[3] || '').trim() };
 }
 
-export function matchSlashSuggestions(prompt) {
+// Most likely first: exact name or alias, then name prefix, then alias prefix.
+// Ties go to the most recently used command (`recent` is newest first).
+export function matchSlashSuggestions(prompt, recent = []) {
   const t = (prompt || '').trimStart();
   if (!t || t.includes('\n')) return [];
   const m = /^([/\\])([a-z?]*)$/i.exec(t);
   if (!m) return [];
   const q = m[2].toLowerCase();
   if (m[1] === '\\' && !q) return [];
-  return SLASH_COMMANDS.filter((c) => c.cmd.slice(1).startsWith(q) || [...ALIASES.entries()].some(([a, target]) => target === c.cmd && a.startsWith(q))).slice(0, 6);
+  const tier = (c) =>
+    c.cmd.slice(1) === q || ALIASES.get(q) === c.cmd ? 0
+      : c.cmd.slice(1).startsWith(q) ? 1
+        : [...ALIASES.entries()].some(([a, target]) => target === c.cmd && a.startsWith(q)) ? 2 : -1;
+  const age = (c) => (recent.includes(c.cmd) ? recent.indexOf(c.cmd) : recent.length);
+  return SLASH_COMMANDS.filter((c) => tier(c) >= 0).sort((a, b) => tier(a) - tier(b) || age(a) - age(b));
 }
 
 export function completeAtFile(text, cursor, cwd) {

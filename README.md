@@ -44,13 +44,17 @@ The chat stays inside Hydra. Hydra runs each message through the agent's headles
 
 - Your messages have a shaded background, so you can tell them apart from the replies when you scroll back. The title takes the colours of the current provider (orange Claude, green OpenAI, blue Gemini), with the provider's mark next to it.
 - While an agent works, Hydra shows a pulsing symbol in that provider's style (`✻` for Claude, `◈` for Codex, `✦` for Gemini), with the active step, tool count and elapsed time.
+- If Claude or Codex makes a plan, the plan shows under that line: `✓` done, `▸` in progress, `○` to do. When a reply ends, one line sums it up, for example `✓ done in 1m 15s · 3 tool calls · edited 2 files: a.js, b.js · plan 4/5`.
 - Repetitive read and search tool bursts collapse automatically so they do not flood the window. Press Ctrl+T or run `/tools` to expand every tool call.
-- Scroll the chat with the mouse wheel, PgUp and PgDn, Alt+Up and Alt+Down, or Ctrl+Home and Ctrl+End. A scrollbar on the right shows your position.
+- Scroll the chat with the mouse wheel, PgUp and PgDn, Alt+Up and Alt+Down, or Ctrl+Home and Ctrl+End. A scrollbar on the right shows your position. When the prompt has more than one line, Ctrl+Home and Ctrl+End jump to its start and end instead.
+- A prompt longer than 7 lines scrolls inside the box, with its own scrollbar. Use the wheel over the box, or the arrow keys.
+- Esc closes an open picker and the slash-command or file suggestion list.
 - Drag the mouse across any text in the chat or prompt box to highlight it and copy it to the clipboard. Hydra copies the text without box borders, and it joins lines that only wrap on screen, so a long path or command in a code block copies as one line. If you turn the wheel during a drag, the highlight stays on the text. Turn the wheel over a long prompt to scroll the prompt box. You can also press Ctrl+Y to copy the last reply, run `/copy code` for the last code block, or press Alt+M to toggle raw terminal selection.
 - In the prompt box, Left, Right, Up and Down move across wrapped and multiline text. Up and Down at the top or bottom recall earlier messages in the chat.
 - With the same agent and model, Hydra resumes the native session. On Claude or Codex, an account change copies the session file so history and prompt cache carry over.
 - When the agent changes, the new agent gets the handover note, the last 3 exchanges, and the git state.
 - If an agent or account runs out of usage during a reply, Hydra sends the same message to the next account. If that agent has no account left, Hydra sends the message to another agent, even if you picked the first agent by hand. The new agent gets the chat, the tool calls the first agent ran, and the git state. You do not type the prompt again. Set `HYDRA_FAILOVER=off` to stop this.
+- Hydra forecasts each usage window from its average rate so far. When the current account is on track to fill within an hour, the chat warns you once. In `auto` account mode, an account that will fill within 30 minutes counts as full, so new work goes to another account first.
 - Once a chat passes 12k characters, Hydra updates the handover note in the background after each reply. It uses Claude Haiku first and falls back to an extractive summary if Claude is unavailable. Press Ctrl+O or run `/note` to inspect it.
 - When context passes 70% (set `HYDRA_THRESHOLD` to change it), the next message starts a fresh session with the handover note. Run `/compact` to do this at any time.
 - You can type while the agent works. Your message does not wait for the whole reply. When the agent's current tool call finishes, Hydra pauses the agent and resumes the same session with your message added, so the agent takes it into account and carries on. A tool call is never cut off part way. If the agent runs no more tools, your message goes when the reply ends.
@@ -60,7 +64,9 @@ The chat stays inside Hydra. Hydra runs each message through the agent's headles
 
 ## Slash commands
 
-Type `/` (or `\` before a command name) and press Tab to complete. If you press Enter on a partial name such as `/re`, Hydra runs the top suggestion:
+A prompt that starts with `/` is a command, not chat. Type `/` to open the command list. Type more letters to filter it. The most likely command is at the top. Use the Up and Down arrows to choose a command, then press Enter to run it. Tab completes the name. Esc closes the list.
+
+If you type only `/` and press Enter, Hydra runs the last command you used. If the command name is not known, Hydra does not send the text. To send chat that starts with `/`, such as a path, put a space before it. You can also type `\` before a command name.
 
 | Command | Action |
 |---|---|
@@ -75,7 +81,7 @@ Type `/` (or `\` before a command name) and press Tab to complete. If you press 
 | `/new` or `/clear` | Start a new empty chat. |
 | `/stop` | Stop the running agent. Unsent messages go back to the prompt box. |
 | `/status` | Show active target, context use, token cache hit rate and account loads. |
-| `/usage` or `/limits` | Show usage bars and reset times for every agent and account. Antigravity has no usage API, so Hydra reads its logs: an account shows as full from a limit hit until the reset. |
+| `/usage` or `/limits` | Show usage bars and reset times for every agent and account. Antigravity has no usage API, so Hydra reads its logs: an account shows as full from a limit hit until the reset. A ⚠ marks a window that will fill before it resets at the current rate. |
 | `/diff` or `/git` | Show `git status` and `git diff --stat` inline without spending tokens. |
 | `/note [refresh]` | Show or rebuild the rolling handover note. |
 | `/tools` | Toggle collapsed vs full tool logs (also Ctrl+T). |

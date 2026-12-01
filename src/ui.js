@@ -1,11 +1,13 @@
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { render, Box, Text, useInput, useApp, useStdout } from 'ink';
-import { AGENTS, loadConfig, listAccounts, findBoundProfile, modelLabel, refreshLiveModels } from './profiles.js';
+import { render, Box, Text, useInput, useApp, useStdout, useStdin } from 'ink';
+import { AGENTS, getHydraHome, loadConfig, listAccounts, findBoundProfile, modelLabel, refreshLiveModels } from './profiles.js';
 import { runTurn, handoffPrompt, transcriptText, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError, gitState, doctorReport } from './chat.js';
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
-import { pickAccount, readUsage } from './usage.js';
+import { pickAccount, readUsage, forecast } from './usage.js';
 import { listSessions } from './adapters.js';
 import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
@@ -227,6 +229,8 @@ export function chatLines(entries, width, { verboseTools = false } = {}) {
       const head = `  ${icon} ${e.tool}`;
       const first = out[at];
       if (first?.text.startsWith(head)) first.runs = [{ text: head, color: nameC, bold: true }, { text: first.text.slice(head.length), color: detailC }];
+    } else if (e.kind === 'summary') {
+      wrapPlain(`✓ ${e.text}`, { color: 'green', dim: true }, '', '  ');
     } else if (e.kind === 'error') {
       wrapPlain(`✗ ${e.text}`, { color: 'red' });
     } else {
@@ -281,7 +285,35 @@ const fmtReset = (epochS) => {
   return m <= 0 ? 'reset' : m < 60 ? `resets in ${m}m` : m < 2880 ? `resets in ${Math.floor(m / 60)}h ${m % 60}m` : `resets in ${Math.round(m / 1440)}d`;
 };
 
-// Markdown usage table for /usage: every agent and account, with bars and reset times.
+const EDIT_TOOLS = /^(edit|write|multiedit|notebookedit|apply_patch)$/i;
+// "done in 42s · 12 tool calls · edited 3 files: a.js, b.js, c.js · plan 4/5"
+export function turnSummary(entries, { secs = 0, todos = null } = {}) {
+  const tools = entries.filter((e) => e.kind === 'tool' && !e.collapsed);
+  const files = [...new Set(tools.filter((e) => EDIT_TOOLS.test(e.tool)).flatMap((e) => String(e.detail || '').split(/,\s*/)).map((f) => path.basename(f.trim().split(/\s+/)[0] || '')).filter(Boolean))];
+  const parts = [`done in ${secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`}`];
+  if (tools.length) parts.push(`${tools.length} tool call${tools.length === 1 ? '' : 's'}`);
+  if (files.length) parts.push(`edited ${files.length} file${files.length === 1 ? '' : 's'}: ${files.slice(0, 4).join(', ')}${files.length > 4 ? ', …' : ''}`);
+  if (todos?.length) parts.push(`plan ${todos.filter((t) => t.status === 'done').length}/${todos.length}`);
+  return parts.join(' · ');
+}
+
+// The agent's to-do list under the "working" line: ✓ done, ▸ current, ○ to do.
+function todoLines(todos) {
+  if (!todos?.length) return [];
+  const mark = { done: ['✓', 'green'], active: ['▸', 'cyan'], todo: ['○', undefined] };
+  return todos.slice(0, 8).map((t) => {
+    const [m, color] = mark[t.status] || mark.todo;
+    const text = `   ${m} ${t.text}`;
+    return { text, runs: [{ text, color, dim: t.status === 'done', bold: t.status === 'active' }] };
+  }).concat(todos.length > 8 ? [{ text: `   … ${todos.length - 8} more`, dim: true }] : []);
+}
+
+const inMins = (epochS) => {
+  const m = Math.max(1, Math.round((epochS * 1000 - Date.now()) / 60000));
+  return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${m % 60}m`;
+};
+
+// Markdown usage table for /usage: every agent and account, with bars, reset times and a forecast.
 export function usageReport(cfg) {
   const bar = (pct) => `${'█'.repeat(Math.round(pct / 10))}${'░'.repeat(10 - Math.round(pct / 10))}`;
   const now = Date.now() / 1000;
@@ -298,7 +330,8 @@ export function usageReport(cfg) {
         const pct = w.resetsAt && w.resetsAt < now ? 0 : Math.min(100, Math.round(w.usedPct));
         return `${w.label} \`${bar(pct)}\` ${pct}%${w.resetsAt ? ` (${fmtReset(w.resetsAt)})` : ''}`;
       });
-      lines.push(`- ${name}: ${wins.join(' · ')}`);
+      const f = forecast(u, now);
+      lines.push(`- ${name}: ${wins.join(' · ')}${f ? ` · ⚠ ${f.label} full in about ${inMins(f.fullAt)} at this rate` : ''}`);
     }
   }
   return lines.join('\n');
@@ -309,16 +342,27 @@ function ago(ms) {
   return m < 60 ? `${m}m` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
 }
 
-function normSelection(sel) {
+export function normSelection(sel) {
   if (!sel) return null;
   const { x1, y1, x2, y2 } = sel;
-  if (y1 < y2 || (y1 === y2 && x1 <= x2)) return { x1, y1, x2, y2 };
-  return { x1: x2, y1: y2, x2: x1, y2: y1 };
+  if (y1 < y2 || (y1 === y2 && x1 <= x2)) return { ...sel, x1, y1, x2, y2 };
+  return { ...sel, x1: x2, y1: y2, x2: x1, y2: y1 };
 }
+
+const SLASH_ROWS = 6;
+const recentCmdsFile = () => path.join(getHydraHome(), 'recent-commands.json');
 
 export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir() }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
+  // Ink drops the key name for keys like Ctrl+Home, so keep the raw bytes for decodeKey.
+  const { internal_eventEmitter: inputEvents } = useStdin();
+  const rawKey = useRef('');
+  useEffect(() => {
+    const keep = (chunk) => { rawKey.current = String(chunk); };
+    inputEvents?.prependListener('input', keep);
+    return () => inputEvents?.removeListener('input', keep);
+  }, [inputEvents]);
   const [cfg, setCfg] = useState(initialCfg);
   const [, setSize] = useState(0);
   useEffect(() => {
@@ -354,6 +398,11 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const [chatOn, setChatOn] = useState(false);
   const [verboseTools, setVerboseTools] = useState(false);
   const [mouseOn, setMouseOn] = useState(true);
+  const [dismissed, setDismissed] = useState(null);
+  const [slashPick, setSlashPick] = useState({ prompt: null, i: 0 }); // arrow-key choice in the / list
+  const [recentCmds, setRecentCmds] = useState(() => {
+    try { return JSON.parse(fs.readFileSync(recentCmdsFile(), 'utf8')); } catch { return []; }
+  });
   const [toast, setToast] = useState('');
   const [selection, setSelection] = useState(null);
   const [, bump] = useState(0);
@@ -393,6 +442,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   }, [sessions, chatOn, find]);
 
   const picks = useMemo(() => ({}), [cfg]);
+  const warned = useMemo(() => new Set(), []);
   const pick = (agent) => (picks[agent] ??= pickAccount(agent, { cfg }));
   const last = conv.current.last;
   const keep = last && (!override.agent || override.agent === last.agent) ? { agent: last.agent, model: last.model, effort: last.effort } : {};
@@ -496,6 +546,7 @@ ${note}` : ran.length ? `${text}
     c.status = 'Starting…';
     c.startedAt = Date.now();
     c.toolCount = 0;
+    c.todos = null;
     histRef.current = { idx: -1, draft: '' };
     setSelection(null);
     setScroll(0);
@@ -520,6 +571,7 @@ ${note}` : ran.length ? `${text}
         c.entries.push({ kind: 'tool', tool: e.tool, detail: e.detail, agent: t.agent });
       }
       if (e.error) c.entries.push({ kind: 'error', text: e.error });
+      if (e.todos) c.todos = e.todos;
       if (e.tokens) {
         c.tokens = {
           input: (c.tokens?.input || 0) + (e.tokens.input || 0),
@@ -551,6 +603,9 @@ ${note}` : ran.length ? `${text}
       c.running = null;
       c.status = '';
       c.last = t;
+      // One line on what the turn did. Skipped when the turn is cut short and carries on.
+      if (!limited && !c.steered && !turn.stopped) c.entries.push({ kind: 'summary', text: turnSummary(c.entries.slice(c.userAt), { secs: Math.round((Date.now() - c.startedAt) / 1000), todos: c.todos }) });
+      c.todos = null;
       // Out of usage: hand the same message to another account, or another agent, even one you did not pick.
       // The next agent gets the chat, the tool calls already run and the git state, so you never retype the prompt.
       if (limited && retry < 4 && process.env.HYDRA_FAILOVER !== 'off') {
@@ -570,6 +625,13 @@ ${note}` : ran.length ? `${text}
         } catch (err) {
           c.entries.push({ kind: 'error', text: err.message });
         }
+      }
+      // Warn once per window when this account is on track to hit its limit within the hour.
+      const soon = forecast(readUsage(t.agent, t.account, { cfg }));
+      const warnKey = soon && `${t.agent}/${t.account}/${soon.label}/${soon.resetsAt}`;
+      if (soon && soon.fullAt - Date.now() / 1000 < 3600 && !warned.has(warnKey)) {
+        warned.add(warnKey);
+        c.entries.push({ kind: 'notice', text: `${t.agent} · ${t.account === 'default' ? 'main' : t.account} is on track to hit its ${soon.label} limit in about ${inMins(soon.fullAt)} (${fmtReset(soon.resetsAt)}). In auto mode Hydra moves new work to another account first.` });
       }
       refreshNote();
       save();
@@ -634,6 +696,9 @@ ${note}` : ran.length ? `${text}
     const c = conv.current;
     const prevPrompt = prompt;
     setPrompt('');
+    const recentNext = [cmd, ...recentCmds.filter((x) => x !== cmd)];
+    setRecentCmds(recentNext);
+    try { fs.writeFileSync(recentCmdsFile(), JSON.stringify(recentNext)); } catch {}
     if (cmd === '/quit') return finish(null);
     if (cmd === '/resume') {
       setChatOn(false);
@@ -792,14 +857,18 @@ ${note}` : ran.length ? `${text}
   const menuBoxRows = focus === 'menu' ? shownOpts.length + menuHeaderRows + (menuScroll + MENU_MAX < optsForChip.length ? 1 : 0) + 1 : 0;
   const menuFirstItemY = 3 + menuHeaderRows;
 
-  const promptInnerW = Math.max(12, panelW - 6);
+  const promptInnerW = Math.max(12, panelW - 7); // one column kept for the prompt scrollbar
   const wrappedPrompt = wrapPrompt(prompt, cursor, promptInnerW);
   const promptScroll = Math.max(0, Math.min(wrappedPrompt.row - MAX_PROMPT_ROWS + 1, wrappedPrompt.lines.length - MAX_PROMPT_ROWS));
   const visiblePromptLines = wrappedPrompt.lines.slice(promptScroll, promptScroll + MAX_PROMPT_ROWS);
 
-  const slashSuggestions = focus === 'prompt' ? matchSlashSuggestions(prompt) : [];
-  const fileSuggestions = focus === 'prompt' && !slashSuggestions.length ? completeAtFile(prompt, cursor, cwd) : [];
-  const suggestRows = slashSuggestions.length ? Math.min(4, slashSuggestions.length) + 1 : fileSuggestions.length ? Math.min(4, fileSuggestions.length) + 1 : 0;
+  // Esc hides the suggestion list until the prompt text changes.
+  const suggestOn = focus === 'prompt' && prompt !== dismissed;
+  const slashSuggestions = suggestOn ? matchSlashSuggestions(prompt, recentCmds) : [];
+  const slashSel = slashPick.prompt === prompt ? Math.min(slashPick.i, slashSuggestions.length - 1) : 0;
+  useEffect(() => setSlashPick({ prompt: null, i: 0 }), [prompt]); // a new prompt starts at the most likely command
+  const fileSuggestions = suggestOn && !slashSuggestions.length ? completeAtFile(prompt, cursor, cwd) : [];
+  const suggestRows = slashSuggestions.length ? Math.min(SLASH_ROWS, slashSuggestions.length) + 1 : fileSuggestions.length ? Math.min(4, fileSuggestions.length) + 1 : 0;
 
   // Header 3 rows, prompt box (2 border + lines) + 1 marginTop = 3 + lines, next line 1, footer 1, plus 1 spare = rows - 9 - lines.
   const chatHeight = Math.max(3, rows - 9 - visiblePromptLines.length - menuBoxRows - suggestRows);
@@ -836,7 +905,7 @@ ${note}` : ran.length ? `${text}
         ...introLines,
         ...bodyChatLines,
         ...(!conv.current.entries.length ? [{ text: '' }, { text: 'New chat. Messages go to the agent in the top right. A route can pick it for the first message.', dim: true }] : []),
-        ...(liveRow ? [liveRow] : []),
+        ...(liveRow ? [liveRow, ...todoLines(conv.current.todos)] : []),
       ]
     : [];
 
@@ -941,7 +1010,7 @@ ${note}` : ran.length ? `${text}
       return;
     }
 
-    const ev = decodeKey(input, key);
+    const ev = decodeKey(input, { ...key, raw: key.raw ?? rawKey.current });
     if (ev.kind === 'noop') return;
 
     if (ev.kind === 'ctrl' && ev.ch === 'c') {
@@ -1041,6 +1110,11 @@ ${note}` : ran.length ? `${text}
 
     // Prompt focus
     const c = conv.current;
+    if (ev.kind === 'escape' && (slashSuggestions.length || fileSuggestions.length)) return setDismissed(prompt);
+    if ((ev.kind === 'up' || ev.kind === 'down') && slashSuggestions.length) {
+      const n = slashSuggestions.length;
+      return setSlashPick({ prompt, i: (slashSel + (ev.kind === 'up' ? n - 1 : 1)) % n });
+    }
     if (chatOn) {
       if (ev.kind === 'escape') {
         // Esc never stops a running agent (/stop does). When idle it returns to the home screen.
@@ -1052,15 +1126,15 @@ ${note}` : ran.length ? `${text}
       if (ev.kind === 'pageDown') return scrollBy(-Math.max(4, chatHeight - 2));
       if (ev.kind === 'scrollUp') return scrollBy(3);
       if (ev.kind === 'scrollDown') return scrollBy(-3);
-      if (ev.kind === 'docHome') return setScroll(maxScroll);
-      if (ev.kind === 'docEnd') return setScroll(0);
+      if (ev.kind === 'docHome') return wrappedPrompt.lines.length > 1 ? setInput(({ text }) => ({ text, pos: 0 })) : setScroll(maxScroll);
+      if (ev.kind === 'docEnd') return wrappedPrompt.lines.length > 1 ? setInput(({ text }) => ({ text, pos: text.length })) : setScroll(0);
     } else if (ev.kind === 'escape') {
       return finish(null);
     }
 
     if (ev.kind === 'tab') {
-      if (!ev.shift && slashSuggestions.length && prompt.trim() !== slashSuggestions[0].cmd) {
-        const completed = `${slashSuggestions[0].cmd}${slashSuggestions[0].args ? ' ' : ''}`;
+      if (!ev.shift && slashSuggestions.length && prompt.trim() !== slashSuggestions[slashSel].cmd) {
+        const completed = `${slashSuggestions[slashSel].cmd}${slashSuggestions[slashSel].args ? ' ' : ''}`;
         return setPrompt(completed);
       }
       if (!ev.shift && fileSuggestions.length) {
@@ -1131,12 +1205,15 @@ ${note}` : ran.length ? `${text}
     }
 
     if (ev.kind === 'return') {
-      // A partial command like "/re" runs the top suggestion, as Tab would complete it.
-      const parsed = parseSlashCommand(prompt) || (slashSuggestions[0] ? parseSlashCommand(slashSuggestions[0].cmd) : null);
+      // With the / list open, Enter runs the highlighted command: the last one used for a bare "/",
+      // otherwise the most likely match. A prompt that starts with "/" is never sent as chat.
+      const parsed = slashSuggestions.length ? parseSlashCommand(slashSuggestions[slashSel].cmd) : parseSlashCommand(prompt);
       if (!parsed && prompt[cursor - 1] === '\\') {
         return setInput(({ text, pos }) => ({ text: `${text.slice(0, pos - 1)}\n${text.slice(pos)}`, pos }));
       }
       if (parsed && (!c.turn || ['/stop', '/copy', '/status', '/usage', '/tools', '/diff', '/note'].includes(parsed.cmd))) return runSlash(parsed);
+      if (parsed) return flash(`${parsed.cmd} waits until the agent finishes. Type /stop to stop it.`);
+      if (prompt.startsWith('/')) return flash(`Unknown command ${prompt.split(/\s/)[0]}. Start with a space to send it as chat.`);
       if (!chatOn) openChat();
       if (prompt.trim()) send(prompt.trim());
       return;
@@ -1216,22 +1293,43 @@ ${note}` : ran.length ? `${text}
         const before = hasCur ? ln.text.slice(0, col) : ln.text;
         const curCh = hasCur ? (ln.text[col] ?? ' ') : '';
         const after = hasCur ? ln.text.slice(col + 1) : '';
+        // A drag in the prompt box: highlight it. Screen rows come from the last render's map.
+        const pSel = selection?.area === 'prompt' ? normSelection(selection) : null;
+        const y = pSel && [...screenMapRef.current.promptRows].find(([, r]) => r.line.start === ln.start)?.[0];
+        const span = y && y >= pSel.y1 && y <= pSel.y2
+          ? [y === pSel.y1 ? Math.max(0, pSel.x1 - panelX - 4) : 0, y === pSel.y2 ? Math.max(0, pSel.x2 - panelX - 3) : ln.text.length]
+          : null;
+        const total = wrappedPrompt.lines.length;
+        const thumb = Math.max(1, Math.round((MAX_PROMPT_ROWS * MAX_PROMPT_ROWS) / total));
+        const thumbTop = Math.round((promptScroll / Math.max(1, total - MAX_PROMPT_ROWS)) * (MAX_PROMPT_ROWS - thumb));
+        const onThumb = idx >= thumbTop && idx < thumbTop + thumb;
         return h(Box, { key: absRow, width: panelW - 4, justifyContent: 'flex-start' },
           h(Text, { color: absRow === 0 ? AGENT_COLOR[target.agent] : undefined, dimColor: absRow > 0 }, pfx),
           // Lines are pre-wrapped; truncate stops Ink re-wrapping a long pasted URL into a one-character column.
-          hasCur
-            ? h(Text, { wrap: 'truncate' }, before, h(Text, { inverse: true }, curCh), after)
-            : h(Text, { wrap: 'truncate' }, ln.text || ' '));
+          h(Box, { flexGrow: 1 },
+            span && span[1] > span[0]
+              ? renderStyledLine({ text: ln.text }, span)
+              : hasCur
+              ? h(Text, { wrap: 'truncate' }, before, h(Text, { inverse: true }, curCh), after)
+              : h(Text, { wrap: 'truncate' }, ln.text || ' ')),
+          total > MAX_PROMPT_ROWS ? h(Text, { color: onThumb ? AGENT_COLOR[target.agent] : undefined, dimColor: !onThumb }, onThumb ? '┃' : '│') : null);
       });
 
   const suggestBar = slashSuggestions.length
     ? h(Box, { flexDirection: 'column', paddingX: 1, marginTop: 0 },
-        slashSuggestions.slice(0, 4).map((s, i) =>
-          h(Text, { key: s.cmd, dimColor: i > 0 },
-            h(Text, { color: 'cyan', bold: i === 0 }, s.cmd.padEnd(10)),
-            s.args ? h(Text, { dimColor: true }, `${s.args}  `) : '  ',
-            h(Text, { dimColor: true }, s.desc))),
-        h(Text, { dimColor: true }, 'Tab completes · Enter runs'))
+        (() => {
+          const first = Math.max(0, Math.min(slashSel - 2, slashSuggestions.length - SLASH_ROWS)); // keep the choice near the top
+          return slashSuggestions.slice(first, first + SLASH_ROWS).map((s, j) => {
+            const on = first + j === slashSel;
+            const last = prompt.trim() === '/' && s.cmd === recentCmds[0];
+            return h(Text, { key: s.cmd, wrap: 'truncate', dimColor: !on },
+              h(Text, { color: 'cyan', bold: on }, `${on ? '›' : ' '} ${s.cmd.padEnd(10)}`),
+              s.args ? h(Text, { dimColor: true }, `${s.args}  `) : '  ',
+              h(Text, { dimColor: true }, s.desc),
+              last ? h(Text, { color: 'yellow' }, '  (last used)') : null);
+          });
+        })(),
+        h(Text, { dimColor: true }, `↑↓ choose · Enter runs · Tab completes · Esc closes${slashSuggestions.length > SLASH_ROWS ? ` · ${slashSel + 1}/${slashSuggestions.length}` : ''}`))
     : fileSuggestions.length
       ? h(Box, { flexDirection: 'column', paddingX: 1 },
           h(Text, { dimColor: true }, `Files: ${fileSuggestions.map((f, i) => (i === 0 ? `[${f.value}]` : f.value)).join('  ')}  (Tab completes)`))

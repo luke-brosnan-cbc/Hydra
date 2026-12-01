@@ -583,6 +583,11 @@ test('chat scrolls via mouse wheel and PgUp/PgDn, formats Markdown, collapses to
   // Provider-specific spinner frames
   assert.notEqual(spinnerFrame('claude', 0).glyph, spinnerFrame('agy', 0).glyph);
   assert.equal(decodeKey('[27u', {}).kind, 'escape');
+  // Ink passes '' for Ctrl+Home and Ctrl+End; the raw bytes still decode.
+  assert.equal(decodeKey('', { ctrl: true, raw: '\x1b[1;5H' }).kind, 'docHome');
+  assert.equal(decodeKey('', { ctrl: true, raw: '\x1b[1;5F' }).kind, 'docEnd');
+  const { normSelection } = await import('../src/ui.js');
+  assert.deepEqual(normSelection({ x1: 9, y1: 4, x2: 2, y2: 1, area: 'chat', text: '' }), { x1: 2, y1: 1, x2: 9, y2: 4, area: 'chat', text: '' }, 'keeps area, so the highlight shows');
   assert.equal(decodeKey('[13;2u', {}).kind, 'newline');
 
   // Mouse wheel scrolling inside chat
@@ -795,4 +800,84 @@ test('agy usage comes from the latest quota hit in its logs', () => {
   assert.equal(u.windows[0].usedPct, 100);
   assert.equal(u.windows[0].resetsAt, new Date(2026, 11, 1, 19, 54, 44).getTime() / 1000);
   assert.equal(agyUsageFrom(dir, new Date(2026, 11, 1, 20, 0, 0)), null, 'reset has passed');
+});
+
+test('progress: plans from Claude and Codex, and a one-line turn summary', async () => {
+  const { parseEvent } = await import('../src/chat.js');
+  const { turnSummary } = await import('../src/ui.js');
+  const cl = parseEvent('claude', { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'TodoWrite', input: { todos: [
+    { content: 'Read code', status: 'completed' }, { content: 'Fix bug', activeForm: 'Fixing bug', status: 'in_progress' }, { content: 'Test', status: 'pending' },
+  ] } }] } });
+  assert.deepEqual(cl.find((e) => e.todos).todos.map((t) => `${t.status}:${t.text}`), ['done:Read code', 'active:Fixing bug', 'todo:Test']);
+  const cx = parseEvent('codex', { type: 'item.updated', item: { type: 'todo_list', items: [{ text: 'a', completed: true }, { text: 'b', completed: false }, { text: 'c', completed: false }] } });
+  assert.deepEqual(cx[0].todos.map((t) => t.status), ['done', 'active', 'todo']);
+  const s = turnSummary([
+    { kind: 'user', text: 'go' },
+    { kind: 'tool', tool: 'Bash', detail: 'npm test' },
+    { kind: 'tool', tool: 'Edit', detail: 'src/a.js' },
+    { kind: 'tool', tool: 'edit', detail: 'src/b.js, src/a.js' },
+  ], { secs: 75, todos: [{ status: 'done' }, { status: 'todo' }] });
+  assert.equal(s, 'done in 1m 15s · 3 tool calls · edited 2 files: a.js, b.js · plan 1/2');
+});
+
+test('usage forecast: when a window fills at its average rate, and auto skips an account about to fill', async () => {
+  const { forecast } = await import('../src/usage.js');
+  const now = 1_000_000;
+  // 5h window opened 3h ago, at 60%: the other 40% takes 2h, which is when it resets anyway.
+  assert.equal(forecast({ windows: [{ label: '5h', usedPct: 60, resetsAt: now + 7200 }] }, now), null);
+  // 75% after 3h: 25% more takes 1h, before the reset in 2h.
+  const f = forecast({ windows: [{ label: '5h', usedPct: 75, resetsAt: now + 7200 }] }, now);
+  assert.equal(Math.round(f.fullAt - now), 3600);
+  assert.equal(forecast({ windows: [{ label: '5h', usedPct: 50, resetsAt: now + 7200 }] }, now), null, 'slow burn');
+  const soon = Date.now() / 1000;
+  const usage = { default: { windows: [{ label: '5h', usedPct: 80, resetsAt: soon + 3600 }] }, work: { windows: [{ label: '5h', usedPct: 85, resetsAt: soon + 600 }] } };
+  const cfg = { profiles: { claude: { work: '/x' } } };
+  // default: 80% after 4h, fills in 1h, exactly at reset: fine. work: 85% but resets in 10 min, never fills.
+  assert.equal(pickAccount('claude', { cfg, usageOf: (a) => usage[a] }), 'default');
+  usage.default.windows[0] = { label: '5h', usedPct: 88, resetsAt: soon + 9000 }; // fills in ~20 min
+  assert.equal(pickAccount('claude', { cfg, usageOf: (a) => usage[a] }), 'work');
+});
+
+test('a prompt starting with / is a command: arrows choose, Enter runs, bare / reruns the last one', async () => {
+  const { matchSlashSuggestions } = await import('../src/format.js');
+  assert.equal(matchSlashSuggestions('/', ['/usage', '/diff'])[0].cmd, '/usage');
+  assert.equal(matchSlashSuggestions('/', ['/usage', '/diff'])[1].cmd, '/diff');
+  assert.equal(matchSlashSuggestions('/lim')[0].cmd, '/usage');
+  assert.equal(matchSlashSuggestions('/n', ['/note'])[0].cmd, '/note');
+  assert.equal(matchSlashSuggestions('/', []).length, 20);
+
+  const hydraHome = mkTmp();
+  const cfg = loadConfig(hydraHome);
+  fs.rmSync(path.join(process.env.HYDRA_HOME, 'recent-commands.json'), { force: true }); // other tests run commands too
+  const sent = [];
+  const run = (target, opts) => (sent.push(opts.prompt), null);
+  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], run, noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 60));
+  const type = async (s) => { for (const ch of s) { ui.stdin.write(ch); await tick(); } };
+  await tick();
+  await type('/');
+  assert.match(ui.lastFrame(), /› \/effort/);
+  ui.stdin.write('\x1b[B');
+  await tick();
+  assert.match(ui.lastFrame(), /› \/model/);
+  ui.stdin.write('\x1b[A');
+  await tick();
+  ui.stdin.write('\x1b[A'); // wraps to the bottom
+  await tick();
+  assert.match(ui.lastFrame(), /› \/quit/);
+  ui.stdin.write('\x7f');
+  await tick();
+  await type('/too');
+  ui.stdin.write('\r');
+  await tick();
+  await type('/');
+  assert.match(ui.lastFrame(), /› \/tools .*\(last used\)/);
+  ui.stdin.write('\x7f');
+  await tick();
+  await type('/zzz');
+  ui.stdin.write('\r');
+  await tick();
+  assert.match(ui.lastFrame(), /Unknown command \/zzz/);
+  assert.deepEqual(sent, []);
+  ui.unmount();
 });
