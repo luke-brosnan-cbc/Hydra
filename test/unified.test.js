@@ -7,7 +7,7 @@ import React from 'react';
 import { render } from 'ink-testing-library';
 
 import { resolveTarget, matchRoute } from '../src/route.js';
-import { loadOf, pickAccount, codexUsageFrom } from '../src/usage.js';
+import { loadOf, pickAccount, codexUsageFrom, agyUsageFrom } from '../src/usage.js';
 import { buildLaunch, resolveSwitch, supervise, requestSwitch } from '../src/launch.js';
 import { loadConfig } from '../src/profiles.js';
 import { routeHint, promptNudge, statusline } from '../src/hooks.js';
@@ -784,4 +784,15 @@ test('tool lines use the provider colours, falling back to the turn agent', asyn
   assert.deepEqual(tools.map((l) => l.runs[0].color), [TOOL_COLOR.codex[0], TOOL_COLOR.claude[0]]);
   assert.equal(tools[0].runs[1].color, TOOL_COLOR.codex[1]);
   assert.equal(tools[0].runs.map((r) => r.text).join(''), tools[0].text);
+});
+
+test('agy usage comes from the latest quota hit in its logs', () => {
+  const dir = mkTmp();
+  fs.mkdirSync(path.join(dir, 'log'));
+  fs.writeFileSync(path.join(dir, 'log', 'cli-1.log'), 'I1201 10:00:00.1 x ok\nE1201 16:41:23.070688 491 x.go:1] Individual quota reached. Please upgrade. Resets in 3h13m21s.\n');
+  fs.writeFileSync(path.join(dir, 'cli.log'), 'E1201 09:00:00.1 1 x] Individual quota reached. Resets in 1h.\n');
+  const u = agyUsageFrom(dir, new Date(2026, 11, 1, 17, 0, 0));
+  assert.equal(u.windows[0].usedPct, 100);
+  assert.equal(u.windows[0].resetsAt, new Date(2026, 11, 1, 19, 54, 44).getTime() / 1000);
+  assert.equal(agyUsageFrom(dir, new Date(2026, 11, 1, 20, 0, 0)), null, 'reset has passed');
 });

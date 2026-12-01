@@ -291,7 +291,7 @@ export function usageReport(cfg) {
       const u = readUsage(agent, account, { cfg });
       const name = `**${agent}/${account === 'default' ? 'main' : account}**`;
       if (!u?.windows?.length) {
-        lines.push(`- ${name}: ${agent === 'agy' ? 'Antigravity does not report usage' : 'no usage data yet'}`);
+        lines.push(`- ${name}: ${agent === 'agy' ? 'no limit hit (Antigravity only reports usage when you hit a limit)' : 'no usage data yet'}`);
         continue;
       }
       const wins = u.windows.map((w) => {

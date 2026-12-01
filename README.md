@@ -75,7 +75,7 @@ Type `/` (or `\` before a command name) and press Tab to complete. If you press 
 | `/new` or `/clear` | Start a new empty chat. |
 | `/stop` | Stop the running agent. Unsent messages go back to the prompt box. |
 | `/status` | Show active target, context use, token cache hit rate and account loads. |
-| `/usage` or `/limits` | Show usage bars and reset times for every agent and account. |
+| `/usage` or `/limits` | Show usage bars and reset times for every agent and account. Antigravity has no usage API, so Hydra reads its logs: an account shows as full from a limit hit until the reset. |
 | `/diff` or `/git` | Show `git status` and `git diff --stat` inline without spending tokens. |
 | `/note [refresh]` | Show or rebuild the rolling handover note. |
 | `/tools` | Toggle collapsed vs full tool logs (also Ctrl+T). |
