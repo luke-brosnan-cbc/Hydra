@@ -106,7 +106,13 @@ export function parseEvent(agent, o, state = {}) {
       return [];
     }
     if (o.type === 'assistant') {
-      const out = (o.message?.content || []).filter((p) => p.type === 'tool_use').map((p) => ({ tool: p.name, detail: toolDetail(p.input) }));
+      const uses = (o.message?.content || []).filter((p) => p.type === 'tool_use');
+      const out = uses.map((p) => ({ tool: p.name, detail: toolDetail(p.input) }));
+      const todo = !o.parent_tool_use_id && uses.find((p) => p.name === 'TodoWrite' && Array.isArray(p.input?.todos));
+      if (todo) {
+        const status = { completed: 'done', in_progress: 'active' };
+        out.push({ todos: todo.input.todos.map((t) => ({ text: (t.status === 'in_progress' && t.activeForm) || t.content, status: status[t.status] || 'todo' })) });
+      }
       const u = o.message?.usage;
       if (u && !o.parent_tool_use_id) {
         const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0);
@@ -131,6 +137,10 @@ export function parseEvent(agent, o, state = {}) {
     if (o.type === 'turn.started') return [{ status: 'Thinking…' }];
     const it = o.item;
     if (o.type === 'item.started' && it?.type === 'reasoning') return [{ status: 'Thinking…' }];
+    if (it?.type === 'todo_list' && Array.isArray(it.items)) {
+      const next = it.items.findIndex((i) => !i.completed);
+      return [{ todos: it.items.map((i, n) => ({ text: i.text, status: i.completed ? 'done' : n === next ? 'active' : 'todo' })) }];
+    }
     if (o.type === 'item.completed' && it?.type === 'agent_message') return [{ text: `${it.text}\n` }];
     if (o.type === 'item.started' && it?.type === 'command_execution') return [{ tool: 'shell', detail: short(String(it.command || '')) }];
     if (o.type === 'item.completed' && it?.type === 'file_change') return [{ tool: 'edit', detail: short((it.changes || []).map((c) => c.path).join(', ')) }, { toolDone: true }];

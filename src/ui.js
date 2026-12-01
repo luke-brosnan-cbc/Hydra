@@ -1,4 +1,5 @@
 import os from 'node:os';
+import path from 'node:path';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout, useStdin } from 'ink';
 import { AGENTS, loadConfig, listAccounts, findBoundProfile, modelLabel, refreshLiveModels } from './profiles.js';
@@ -227,6 +228,8 @@ export function chatLines(entries, width, { verboseTools = false } = {}) {
       const head = `  ${icon} ${e.tool}`;
       const first = out[at];
       if (first?.text.startsWith(head)) first.runs = [{ text: head, color: nameC, bold: true }, { text: first.text.slice(head.length), color: detailC }];
+    } else if (e.kind === 'summary') {
+      wrapPlain(`✓ ${e.text}`, { color: 'green', dim: true }, '', '  ');
     } else if (e.kind === 'error') {
       wrapPlain(`✗ ${e.text}`, { color: 'red' });
     } else {
@@ -282,6 +285,29 @@ const fmtReset = (epochS) => {
 };
 
 // Markdown usage table for /usage: every agent and account, with bars and reset times.
+const EDIT_TOOLS = /^(edit|write|multiedit|notebookedit|apply_patch)$/i;
+// "done in 42s · 12 tool calls · edited 3 files: a.js, b.js, c.js · plan 4/5"
+export function turnSummary(entries, { secs = 0, todos = null } = {}) {
+  const tools = entries.filter((e) => e.kind === 'tool' && !e.collapsed);
+  const files = [...new Set(tools.filter((e) => EDIT_TOOLS.test(e.tool)).flatMap((e) => String(e.detail || '').split(/,\s*/)).map((f) => path.basename(f.trim().split(/\s+/)[0] || '')).filter(Boolean))];
+  const parts = [`done in ${secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`}`];
+  if (tools.length) parts.push(`${tools.length} tool call${tools.length === 1 ? '' : 's'}`);
+  if (files.length) parts.push(`edited ${files.length} file${files.length === 1 ? '' : 's'}: ${files.slice(0, 4).join(', ')}${files.length > 4 ? ', …' : ''}`);
+  if (todos?.length) parts.push(`plan ${todos.filter((t) => t.status === 'done').length}/${todos.length}`);
+  return parts.join(' · ');
+}
+
+// The agent's to-do list under the "working" line: ✓ done, ▸ current, ○ to do.
+function todoLines(todos) {
+  if (!todos?.length) return [];
+  const mark = { done: ['✓', 'green'], active: ['▸', 'cyan'], todo: ['○', undefined] };
+  return todos.slice(0, 8).map((t) => {
+    const [m, color] = mark[t.status] || mark.todo;
+    const text = `   ${m} ${t.text}`;
+    return { text, runs: [{ text, color, dim: t.status === 'done', bold: t.status === 'active' }] };
+  }).concat(todos.length > 8 ? [{ text: `   … ${todos.length - 8} more`, dim: true }] : []);
+}
+
 export function usageReport(cfg) {
   const bar = (pct) => `${'█'.repeat(Math.round(pct / 10))}${'░'.repeat(10 - Math.round(pct / 10))}`;
   const now = Date.now() / 1000;
@@ -505,6 +531,7 @@ ${note}` : ran.length ? `${text}
     c.status = 'Starting…';
     c.startedAt = Date.now();
     c.toolCount = 0;
+    c.todos = null;
     histRef.current = { idx: -1, draft: '' };
     setSelection(null);
     setScroll(0);
@@ -529,6 +556,7 @@ ${note}` : ran.length ? `${text}
         c.entries.push({ kind: 'tool', tool: e.tool, detail: e.detail, agent: t.agent });
       }
       if (e.error) c.entries.push({ kind: 'error', text: e.error });
+      if (e.todos) c.todos = e.todos;
       if (e.tokens) {
         c.tokens = {
           input: (c.tokens?.input || 0) + (e.tokens.input || 0),
@@ -560,6 +588,9 @@ ${note}` : ran.length ? `${text}
       c.running = null;
       c.status = '';
       c.last = t;
+      // One line on what the turn did. Skipped when the turn is cut short and carries on.
+      if (!limited && !c.steered && !turn.stopped) c.entries.push({ kind: 'summary', text: turnSummary(c.entries.slice(c.userAt), { secs: Math.round((Date.now() - c.startedAt) / 1000), todos: c.todos }) });
+      c.todos = null;
       // Out of usage: hand the same message to another account, or another agent, even one you did not pick.
       // The next agent gets the chat, the tool calls already run and the git state, so you never retype the prompt.
       if (limited && retry < 4 && process.env.HYDRA_FAILOVER !== 'off') {
@@ -847,7 +878,7 @@ ${note}` : ran.length ? `${text}
         ...introLines,
         ...bodyChatLines,
         ...(!conv.current.entries.length ? [{ text: '' }, { text: 'New chat. Messages go to the agent in the top right. A route can pick it for the first message.', dim: true }] : []),
-        ...(liveRow ? [liveRow] : []),
+        ...(liveRow ? [liveRow, ...todoLines(conv.current.todos)] : []),
       ]
     : [];
 

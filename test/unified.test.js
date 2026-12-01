@@ -801,3 +801,21 @@ test('agy usage comes from the latest quota hit in its logs', () => {
   assert.equal(u.windows[0].resetsAt, new Date(2026, 11, 1, 19, 54, 44).getTime() / 1000);
   assert.equal(agyUsageFrom(dir, new Date(2026, 11, 1, 20, 0, 0)), null, 'reset has passed');
 });
+
+test('progress: plans from Claude and Codex, and a one-line turn summary', async () => {
+  const { parseEvent } = await import('../src/chat.js');
+  const { turnSummary } = await import('../src/ui.js');
+  const cl = parseEvent('claude', { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'TodoWrite', input: { todos: [
+    { content: 'Read code', status: 'completed' }, { content: 'Fix bug', activeForm: 'Fixing bug', status: 'in_progress' }, { content: 'Test', status: 'pending' },
+  ] } }] } });
+  assert.deepEqual(cl.find((e) => e.todos).todos.map((t) => `${t.status}:${t.text}`), ['done:Read code', 'active:Fixing bug', 'todo:Test']);
+  const cx = parseEvent('codex', { type: 'item.updated', item: { type: 'todo_list', items: [{ text: 'a', completed: true }, { text: 'b', completed: false }, { text: 'c', completed: false }] } });
+  assert.deepEqual(cx[0].todos.map((t) => t.status), ['done', 'active', 'todo']);
+  const s = turnSummary([
+    { kind: 'user', text: 'go' },
+    { kind: 'tool', tool: 'Bash', detail: 'npm test' },
+    { kind: 'tool', tool: 'Edit', detail: 'src/a.js' },
+    { kind: 'tool', tool: 'edit', detail: 'src/b.js, src/a.js' },
+  ], { secs: 75, todos: [{ status: 'done' }, { status: 'todo' }] });
+  assert.equal(s, 'done in 1m 15s · 3 tool calls · edited 2 files: a.js, b.js · plan 1/2');
+});
