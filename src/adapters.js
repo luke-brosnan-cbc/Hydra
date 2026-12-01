@@ -251,11 +251,29 @@ export function parseAgySession(filePath) {
   };
 }
 
+const SESSION_CACHE = new Map();
+
 export function parseSession(filePath, provider) {
-  if (provider === 'claude') return parseClaudeSession(filePath);
-  if (provider === 'codex') return parseCodexSession(filePath);
-  if (provider === 'agy') return parseAgySession(filePath);
-  throw new Error(`Unknown provider: ${provider}`);
+  const cacheKey = `${provider}:${filePath}`;
+  try {
+    const st = fs.statSync(filePath);
+    const hit = SESSION_CACHE.get(cacheKey);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.session;
+    const session =
+      provider === 'claude' ? parseClaudeSession(filePath)
+      : provider === 'codex' ? parseCodexSession(filePath)
+      : provider === 'agy' ? parseAgySession(filePath)
+      : (() => { throw new Error(`Unknown provider: ${provider}`); })();
+    if (SESSION_CACHE.size > 2000) SESSION_CACHE.clear();
+    SESSION_CACHE.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, session });
+    return session;
+  } catch (err) {
+    if (/Unknown provider/.test(err.message)) throw err;
+    if (provider === 'claude') return parseClaudeSession(filePath);
+    if (provider === 'codex') return parseCodexSession(filePath);
+    if (provider === 'agy') return parseAgySession(filePath);
+    throw err;
+  }
 }
 
 export function listSessionFiles({ provider, roots = getDefaultRoots(), limit = 20 } = {}) {

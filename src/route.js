@@ -1,18 +1,21 @@
 import { loadConfig, findBoundProfile } from './profiles.js';
 import { pickAccount } from './usage.js';
 
-// Which route (if any) a prompt matches. First match wins.
+const DEFAULT_PRIORITY = { code: 2, writing: 1 };
+
+// Which route (if any) a prompt matches. Higher `priority` wins when multiple match (e.g. "summarize and fix this bug").
 export function matchRoute(prompt, cfg = loadConfig()) {
   if (!prompt) return null;
-  return (
-    cfg.routes.find((r) => {
-      try {
-        return new RegExp(r.match, 'i').test(prompt);
-      } catch {
-        return false; // a bad regex in config must not break launching
-      }
-    }) || null
-  );
+  const hits = (cfg.routes || []).filter((r) => {
+    try {
+      return new RegExp(r.match, 'i').test(prompt);
+    } catch {
+      return false; // a bad regex in config must not break launching
+    }
+  });
+  if (!hits.length) return null;
+  const rank = (r) => r.priority ?? DEFAULT_PRIORITY[r.name] ?? 1;
+  return hits.reduce((best, r) => (rank(r) > rank(best) ? r : best), hits[0]);
 }
 
 // Full launch target: explicit overrides > route > project binding > config defaults.
