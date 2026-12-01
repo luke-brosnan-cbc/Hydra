@@ -595,7 +595,7 @@ test('chat scrolls via mouse wheel and PgUp/PgDn, formats Markdown, collapses to
   await tick();
   ui.stdin.write('\r');
   await tick();
-  assert.match(ui.lastFrame(), /Claude · Starting/);
+  assert.match(ui.lastFrame(), /claude is working · \ds · Starting/);
   const manyLines = Array.from({ length: 45 }, (_, i) => `Line number ${i + 1}`).join('\n');
   activeTurn.emit('event', { text: manyLines });
   activeTurn.emit('event', { done: true });
@@ -604,11 +604,111 @@ test('chat scrolls via mouse wheel and PgUp/PgDn, formats Markdown, collapses to
   ui.stdin.write('\x1b[<64;20;10M'); // mouse wheel up
   ui.stdin.write('\x1b[<64;20;10M');
   await tick();
-  assert.match(ui.lastFrame(), /Scrolled up/);
+  assert.match(ui.lastFrame(), /6 lines up/);
   ui.stdin.write('\x1b[<65;20;10M'); // mouse wheel down
   ui.stdin.write('\x1b[<65;20;10M');
   await tick();
-  assert.doesNotMatch(ui.lastFrame(), /Scrolled up/);
+  assert.doesNotMatch(ui.lastFrame(), /lines up/);
   ui.unmount();
 });
 
+test('chat text wraps by words; the prompt edits at the cursor and takes new lines', async () => {
+  const { wrapText, editPrompt, isNewline } = await import('../src/ui.js');
+  assert.deepEqual(wrapText('the claude agent', 10), ['the claude', 'agent']);
+  assert.deepEqual(wrapText('abcdefghijkl', 5), ['abcde', 'fghij', 'kl'], 'a word longer than a line is cut');
+  const k = (o = {}) => ({ return: false, ctrl: false, meta: false, ...o });
+  let s = { text: 'helo', cur: 4 };
+  s = editPrompt(s, '', k({ leftArrow: true }));
+  s = editPrompt(s, 'l', k());
+  assert.deepEqual(s, { text: 'hello', cur: 4 });
+  s = editPrompt(s, '', k({ delete: true }));
+  assert.deepEqual(s, { text: 'helo', cur: 3 });
+  for (const nl of ['\r', '\n', '[27;2;13~', '[13;2u']) assert.ok(isNewline(nl, k()), JSON.stringify(nl));
+  assert.ok(!isNewline('\r', k({ return: true })), 'plain Enter sends');
+  assert.deepEqual(editPrompt({ text: 'ab', cur: 1 }, '\n', k()), { text: 'a\nb', cur: 2 });
+});
+
+test('the chat fits the screen, shows a spinner while working, and the wheel scrolls it', async () => {
+  const { EventEmitter } = await import('node:events');
+  let turn;
+  const run = () => (turn = Object.assign(new EventEmitter(), { stop() {} }));
+  const ui = render(React.createElement(Home, { cfg: loadConfig(mkTmp()), cwd: process.cwd(), sessions: [], run, noteWriter: async () => null }));
+  {
+    const tick = () => new Promise((r) => setTimeout(r, 60));
+    await tick();
+    for (const ch of 'hi') ui.stdin.write(ch);
+    await tick();
+    ui.stdin.write('\r');
+    await tick();
+    assert.match(ui.lastFrame(), /is working · \ds/);
+    turn.emit('event', { text: Array.from({ length: 80 }, (_, i) => `line ${i}`).join('\n') });
+    turn.emit('event', { done: true });
+    await tick();
+    const frame = ui.lastFrame();
+    assert.ok(frame.split('\n').length < 30, `frame is ${frame.split('\n').length} rows`);
+    assert.match(frame, /line 79/);
+    assert.doesNotMatch(frame, /is working/);
+    ui.stdin.write('\x1b[<64;10;10M'); // wheel up
+    await tick();
+    assert.doesNotMatch(ui.lastFrame(), /line 79/);
+    assert.match(ui.lastFrame(), /3 lines up/);
+  }
+  ui.unmount();
+});
+
+test('a message sent while the agent works is queued; the spinner names the agent that runs', async () => {
+  const { EventEmitter } = await import('node:events');
+  const runs = [];
+  const run = (target, opts) => {
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    runs.push({ target, prompt: opts.prompt, turn });
+    return turn;
+  };
+  const ui = render(React.createElement(Home, { cfg: loadConfig(mkTmp()), cwd: process.cwd(), sessions: [], run, noteWriter: async () => null }));
+  try {
+    const tick = () => new Promise((r) => setTimeout(r, 60));
+    const type = async (s) => { for (const ch of s) ui.stdin.write(ch); await tick(); ui.stdin.write('\r'); await tick(); };
+    await tick();
+    await type('one');
+    await type('two');
+    assert.equal(runs.length, 1, 'second message waits');
+    assert.match(ui.lastFrame(), /queued, sends when this reply ends: two/);
+    runs[0].turn.emit('event', { done: true });
+    await tick();
+    assert.equal(runs.length, 2);
+    assert.match(runs[1].prompt, /two/);
+    runs[1].turn.emit('event', { done: true });
+    await tick();
+    // Pick codex in the agent picker: Tab, Enter opens the menu, Down to codex, Enter.
+    for (const k of ['\t', '\r', '\x1b[B', '\r']) { ui.stdin.write(k); await tick(); }
+    await type('three');
+    assert.equal(runs[2].target.agent, 'codex');
+    assert.match(ui.lastFrame(), /codex is working/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('text before a tool call is a dim step; the text after the last tool is the answer', async () => {
+  const { chatLines } = await import('../src/ui.js');
+  const lines = chatLines([
+    { kind: 'user', text: 'fix it' },
+    { kind: 'text', text: 'Checking the tests' },
+    { kind: 'tool', tool: 'Bash', detail: 'npm test' },
+    { kind: 'text', text: 'Fixed.' },
+  ], 80);
+  const step = lines.find((l) => l.text.includes('Checking'));
+  const answer = lines.find((l) => l.text.includes('Fixed.'));
+  assert.ok(step.dim && step.text.startsWith('  '), 'step is dim and indented');
+  assert.ok(!answer.dim && answer.text === 'Fixed.', 'answer is plain');
+});
+
+test('markdown tables are drawn with box lines and fit the width', async () => {
+  const { markdownLines } = await import('../src/ui.js');
+  const lines = markdownLines('| a | b |\n|---|---|\n| one | a long cell that has to wrap to fit |', 30);
+  assert.ok(lines.every((l) => l.text.length <= 30), lines.map((l) => l.text).join('\n'));
+  assert.match(lines[0].text, /^┌─+┬─+┐$/);
+  assert.ok(lines[1].bold && /│ a +│ b +│/.test(lines[1].text), 'header row');
+  assert.ok(!lines.some((l) => l.text.includes('---')), 'the separator row is not shown as text');
+  assert.deepEqual(markdownLines('- **x**', 20).map((l) => l.text), ['• x']);
+});

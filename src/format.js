@@ -7,17 +7,17 @@ export const AGENT_COLOR = { claude: '#d97757', codex: '#10a37f', agy: '#4285f4'
 // Provider-specific pulsing glyphs and palettes for active turns.
 export const SPINNERS = {
   claude: {
-    label: 'Claude',
+    label: 'claude',
     frames: ['✢', '✳', '✶', '✻', '✽', '✶', '✳'],
     colors: ['#d97757', '#e88b6b', '#f59e7b', '#fbbf94', '#f59e7b', '#e88b6b'],
   },
   codex: {
-    label: 'Codex',
+    label: 'codex',
     frames: ['◇', '◈', '◆', '◈', '❖', '◈'],
     colors: ['#10a37f', '#22c59b', '#34d399', '#6ee7b7', '#34d399', '#22c59b'],
   },
   agy: {
-    label: 'Gemini',
+    label: 'agy',
     frames: ['✦', '✧', '★', '✧', '✦', '⋆'],
     colors: ['#4285f4', '#669df6', '#8ab4f8', '#a78bfa', '#8ab4f8', '#669df6'],
   },
@@ -32,6 +32,22 @@ export function spinnerFrame(agent, tick = 0) {
   };
 }
 
+// Word wrap to width w: break at the last space that fits, hard-cut only a word longer than a line.
+export function wrapText(text, w) {
+  const out = [];
+  const limit = Math.max(1, w);
+  for (const raw of String(text ?? '').split('\n')) {
+    let s = raw;
+    while (s.length > limit) {
+      const cut = s.lastIndexOf(' ', limit);
+      out.push(s.slice(0, cut > 0 ? cut : limit));
+      s = s.slice(cut > 0 ? cut + 1 : limit);
+    }
+    out.push(s);
+  }
+  return out;
+}
+
 // Shift+Enter, Alt+Enter, Ctrl+Enter, or Ctrl+J inserts a newline instead of submitting.
 export function isNewlineKey(input, key = {}) {
   if (input === '\n') return true;
@@ -40,12 +56,35 @@ export function isNewlineKey(input, key = {}) {
   return /^\x1b?\[(?:(?:13|10);[2-8](?:;13)?u|27;[2-8];13~)$/.test(input || '');
 }
 
+export const isNewline = isNewlineKey;
+
+// Prompt editing helper compatible with fast-typed / pasted chunks.
+export function editPrompt({ text, cur }, input, key = {}) {
+  if (key.leftArrow) return { text, cur: Math.max(0, cur - 1) };
+  if (key.rightArrow) return { text, cur: Math.min(text.length, cur + 1) };
+  if (key.ctrl && input === 'a') return { text, cur: lineHome(text, cur) };
+  if (key.ctrl && input === 'e') return { text, cur: lineEnd(text, cur) };
+  if (key.ctrl && input === 'u') return { text: '', cur: 0 };
+  if (key.raw === '\x1b[3~') return cur < text.length ? { text: text.slice(0, cur) + text.slice(cur + 1), cur } : { text, cur };
+  // Backspace arrives as `key.delete` (\x7f) on most terminals in Ink 5.
+  if (key.backspace || key.delete) return cur ? { text: text.slice(0, cur - 1) + text.slice(cur), cur: cur - 1 } : { text, cur };
+  if (isNewlineKey(input, key)) return { text: `${text.slice(0, cur)}\n${text.slice(cur)}`, cur: cur + 1 };
+  if (input && !key.ctrl && !key.meta) {
+    let s = { text, cur };
+    for (const ch of input.replace(/\r\n?/g, '\n').replace(/\t/g, '  ')) {
+      if (ch === '\x7f' || ch === '\b') s = s.cur ? { text: s.text.slice(0, s.cur - 1) + s.text.slice(s.cur), cur: s.cur - 1 } : s;
+      else if (ch >= ' ' || ch === '\n') s = { text: s.text.slice(0, s.cur) + ch + s.text.slice(s.cur), cur: s.cur + ch.length };
+    }
+    return s;
+  }
+  return null;
+}
+
 // Normalizes Kitty CSI-u, xterm modifyOtherKeys, and ANSI navigation sequences that Ink's parser misses.
 export function decodeKey(input = '', key = {}) {
   const s = input.startsWith('\x1b') ? input.slice(1) : input;
   if (isNewlineKey(input, key)) return { kind: 'newline' };
 
-  // Kitty CSI u: [code ; mod u   or   [code u
   const csiU = /^\[(\d+)(?:;(\d+)(?::\d+)?)?u$/.exec(s);
   if (csiU) {
     const code = Number(csiU[1]);
@@ -66,7 +105,6 @@ export function decodeKey(input = '', key = {}) {
     return { kind: 'noop' };
   }
 
-  // xterm modifyOtherKeys: [27 ; mod ; code ~
   const mok = /^\[27;(\d+);(\d+)~$/.exec(s);
   if (mok) {
     const mod = Math.max(0, Number(mok[1]) - 1);
@@ -78,7 +116,6 @@ export function decodeKey(input = '', key = {}) {
     return { kind: 'noop' };
   }
 
-  // Modified arrows / Home / End / Delete that Ink leaves in `input` or drops
   const nav = /^\[(?:1;(\d+))?([ABCDHF])$/.exec(s);
   if (nav) {
     const mod = Math.max(0, Number(nav[1] || 1) - 1);
@@ -92,6 +129,7 @@ export function decodeKey(input = '', key = {}) {
     if (dir === 'A') return { kind: alt ? 'scrollUp' : 'up' };
     if (dir === 'B') return { kind: alt ? 'scrollDown' : 'down' };
   }
+  if (s === '[3~' || key.raw === '\x1b[3~') return { kind: 'delete' };
   if (/^\[(?:1|7)~$/.test(s) || key.raw === '\x1b[H' || key.raw === '\x1bOH' || key.raw === '\x1b[1~') return { kind: 'home' };
   if (/^\[(?:4|8)~$/.test(s) || key.raw === '\x1b[F' || key.raw === '\x1bOF' || key.raw === '\x1b[4~') return { kind: 'end' };
   if (s === '[Z' || (key.tab && key.shift)) return { kind: 'tab', shift: true };
@@ -104,18 +142,18 @@ export function decodeKey(input = '', key = {}) {
   if (key.downArrow) return { kind: key.meta ? 'scrollDown' : 'down' };
   if (key.leftArrow) return { kind: key.ctrl || key.meta ? 'wordLeft' : 'left' };
   if (key.rightArrow) return { kind: key.ctrl || key.meta ? 'wordRight' : 'right' };
-  if (key.backspace) return { kind: key.ctrl || key.meta ? 'deleteWordBack' : 'backspace' };
-  if (key.delete) return { kind: 'delete' };
+  // In Ink 5, \x7f sets key.delete = true; forward delete (\x1b[3~) was handled above.
+  if (key.backspace || key.delete) return { kind: key.ctrl || key.meta ? 'deleteWordBack' : 'backspace' };
   if (key.ctrl && input) return { kind: 'ctrl', ch: input.toLowerCase(), shift: Boolean(key.shift), alt: Boolean(key.meta) };
   if (key.meta && input === 'b') return { kind: 'wordLeft' };
   if (key.meta && input === 'f') return { kind: 'wordRight' };
   if (key.meta && (input === 'm' || input === 'M')) return { kind: 'alt', ch: 'm' };
   if (key.meta && (input === 'c' || input === 'C')) return { kind: 'alt', ch: 'c' };
 
-  // Drop partial mouse reports or unhandled CSI/SS3 sequences so they never corrupt prompt text.
   if (/^(?:\[<[\d;]*[mM]?|\[[\d;<>?]*[A-Za-z~^$u]|O[A-Za-z])$/.test(s)) return { kind: 'noop' };
 
   if (input && !key.ctrl && !key.meta) {
+    if (input.includes('\x7f') || input.includes('\b')) return { kind: 'chunk', raw: input };
     const clean = input.replace(/\r\n?/g, '\n').replace(/\t/g, '  ').replace(/[\x00-\x09\x0b-\x1f\x7f]/g, '');
     if (clean) return { kind: 'text', text: clean };
   }
@@ -146,9 +184,8 @@ export function lineEnd(text, pos) {
   return nl < 0 ? text.length : nl;
 }
 
-// Wraps prompt text deterministically to `width`, returning visual lines [{ text, start, end }] and cursor { row, col }.
 export function wrapPrompt(text, cursor, width) {
-  const w = Math.max(8, width - 1); // reserve 1 col for end-of-line cursor block
+  const w = Math.max(8, width - 1);
   const lines = [];
   let idx = 0;
   const parts = text.split('\n');
@@ -163,7 +200,7 @@ export function wrapPrompt(text, cursor, width) {
         let cut = Math.min(w, rem);
         if (rem > w) {
           const sp = seg.lastIndexOf(' ', off + w);
-          if (sp > off) cut = sp - off + 1; // keep space on current visual line so indices stay contiguous
+          if (sp > off) cut = sp - off + 1;
         }
         lines.push({ text: seg.slice(off, off + cut), start: idx + off, end: idx + off + cut });
         off += cut;
@@ -190,7 +227,7 @@ export function wrapPrompt(text, cursor, width) {
 export function moveCursorVertical(text, cursor, width, delta) {
   const { lines, row, col } = wrapPrompt(text, cursor, width);
   const nextRow = row + delta;
-  if (nextRow < 0 || nextRow >= lines.length) return null; // caller can handle history or session list
+  if (nextRow < 0 || nextRow >= lines.length) return null;
   const target = lines[nextRow];
   const maxCol = target.text.endsWith(' ') && nextRow + 1 < lines.length && lines[nextRow + 1].start === target.end
     ? Math.max(0, target.text.length - 1)
@@ -216,6 +253,7 @@ export function parseInline(raw = '', baseStyle = {}) {
   return runs.length ? runs : [{ text: '', ...baseStyle }];
 }
 
+const stripInline = (s) => runsText(parseInline(s));
 const runsText = (runs) => runs.map((r) => r.text).join('');
 
 function sliceRuns(runs, start, end) {
@@ -240,7 +278,7 @@ export function wrapRuns(runs, width, indent = '', contIndent = indent, indentSt
   let offset = 0;
   do {
     const pfx = first ? indent : contIndent;
-    const w = Math.max(8, width - pfx.length);
+    const w = Math.max(1, width - pfx.length);
     const rem = plain.length - offset;
     let cut = Math.min(w, rem);
     if (rem > w) {
@@ -257,6 +295,35 @@ export function wrapRuns(runs, width, indent = '', contIndent = indent, indentSt
   return out;
 }
 
+const TABLE_ROW = /^\s*\|.*\|\s*$/;
+const TABLE_RULE = /^\s*\|[\s:|-]+\|\s*$/;
+
+// Box-drawn Markdown table that shrinks widest columns to fit `width` and wraps long cells.
+export function tableLines(block, width) {
+  const hasHeader = block.length > 1 && TABLE_RULE.test(block[1]);
+  const rows = block.filter((l) => !TABLE_RULE.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => stripInline(c.trim())));
+  if (!rows.length) return [];
+  const n = Math.max(...rows.map((r) => r.length));
+  const w = Array.from({ length: n }, (_, j) => Math.max(1, ...rows.map((r) => (r[j] || '').length)));
+  while (w.reduce((a, b) => a + b, 0) + 3 * n + 1 > width && Math.max(...w) > 3) w[w.indexOf(Math.max(...w))]--;
+  const rule = (l, m, r) => {
+    const text = l + w.map((x) => '─'.repeat(x + 2)).join(m) + r;
+    return { text, dim: true, runs: [{ text, dim: true }] };
+  };
+  const out = [rule('┌', '┬', '┐')];
+  rows.forEach((r, ri) => {
+    const cells = w.map((x, j) => wrapText(r[j] || '', x));
+    const head = hasHeader && ri === 0;
+    for (let k = 0; k < Math.max(...cells.map((c) => c.length)); k++) {
+      const text = `│${cells.map((c, j) => ` ${(c[k] || '').padEnd(w[j])} `).join('│')}│`;
+      out.push({ text, bold: head, runs: [{ text, bold: head }] });
+    }
+    if (head) out.push(rule('├', '┼', '┤'));
+  });
+  out.push(rule('└', '┴', '┘'));
+  return out;
+}
+
 // Formats a Markdown message into wrapped terminal lines with styled `runs` and plain `text`.
 export function formatMarkdown(md, width, { accent = 'cyan' } = {}) {
   const clean = String(md || '').replace(/\r\n?/g, '\n').replace(/\t/g, '  ').replace(/^\n+|\n+$/g, '');
@@ -268,17 +335,8 @@ export function formatMarkdown(md, width, { accent = 'cyan' } = {}) {
 
   const flushTable = () => {
     if (!tableBuf.length) return;
-    const rows = tableBuf.map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim()));
+    out.push(...tableLines(tableBuf, width));
     tableBuf = [];
-    const dataRows = rows.filter((r) => !r.every((c) => /^[-:]+$/.test(c)));
-    if (!dataRows.length) return;
-    const cols = Math.max(...dataRows.map((r) => r.length));
-    const widths = Array.from({ length: cols }, (_, c) => Math.min(28, Math.max(3, ...dataRows.map((r) => (r[c] || '').length))));
-    dataRows.forEach((r, idx) => {
-      const line = widths.map((cw, c) => (r[c] || '').slice(0, cw).padEnd(cw)).join(' │ ');
-      const clipped = line.slice(0, width);
-      out.push({ text: clipped, runs: [{ text: clipped, bold: idx === 0, dim: false }] });
-    });
   };
 
   for (const line of rawLines) {
@@ -289,17 +347,17 @@ export function formatMarkdown(md, width, { accent = 'cyan' } = {}) {
         inCode = true;
         const lang = fence[1] ? ` ${fence[1]} ` : '';
         const rule = `╭─${lang}${'─'.repeat(Math.max(2, Math.min(24, width - 4 - lang.length)))}`;
-        out.push({ text: rule, runs: [{ text: rule, dim: true }] });
+        out.push({ text: rule, dim: true, runs: [{ text: rule, dim: true }] });
       } else {
         inCode = false;
         const rule = `╰${'─'.repeat(Math.min(26, Math.max(4, width - 2)))}`;
-        out.push({ text: rule, runs: [{ text: rule, dim: true }] });
+        out.push({ text: rule, dim: true, runs: [{ text: rule, dim: true }] });
       }
       continue;
     }
 
     if (inCode) {
-      const w = Math.max(8, width - 2);
+      const w = Math.max(4, width - 2);
       let s = line;
       do {
         const chunk = s.slice(0, w);
@@ -309,7 +367,7 @@ export function formatMarkdown(md, width, { accent = 'cyan' } = {}) {
       continue;
     }
 
-    if (/^\|.*\|$/.test(line.trim())) {
+    if (TABLE_ROW.test(line)) {
       tableBuf.push(line);
       continue;
     }
@@ -320,9 +378,9 @@ export function formatMarkdown(md, width, { accent = 'cyan' } = {}) {
       continue;
     }
 
-    if (/^(?:---+|___+|\*\*\*+)\s*$/.test(line.trim())) {
+    if (/^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line)) {
       const hr = '─'.repeat(Math.min(width, 40));
-      out.push({ text: hr, runs: [{ text: hr, dim: true }] });
+      out.push({ text: hr, dim: true, runs: [{ text: hr, dim: true }] });
       continue;
     }
 
@@ -330,14 +388,14 @@ export function formatMarkdown(md, width, { accent = 'cyan' } = {}) {
     if (heading) {
       if (out.length && out[out.length - 1].text !== '') out.push({ text: '', runs: [{ text: '' }] });
       const runs = parseInline(heading[2].trim(), { bold: true, color: heading[1].length <= 2 ? accent : undefined });
-      out.push(...wrapRuns(runs, width));
+      out.push(...wrapRuns(runs, width).map((l) => ({ ...l, bold: true })));
       continue;
     }
 
     const quote = /^>\s?(.*)$/.exec(line);
     if (quote) {
       const runs = parseInline(quote[1], { dim: true, italic: true });
-      out.push(...wrapRuns(runs, width, '▎ ', '▎ ', { dim: true }));
+      out.push(...wrapRuns(runs, width, '▎ ', '▎ ', { dim: true }).map((l) => ({ ...l, dim: true })));
       continue;
     }
 
@@ -402,31 +460,30 @@ export function collapseEntries(entries, { verbose = false } = {}) {
   return out;
 }
 
-// Copies text to the OS clipboard and emits OSC 52 for modern terminals / SSH.
+// Copies text to the OS clipboard (UTF-16LE for Windows clip.exe) and falls back to OSC 52.
 export function copyToClipboard(text, stdout = process.stdout) {
   if (!text) return false;
-  let ok = false;
-  if (stdout?.isTTY && stdout?.write) {
-    try {
-      stdout.write(`\x1b]52;c;${Buffer.from(text, 'utf8').toString('base64')}\x07`);
-      ok = true;
-    } catch {}
-  }
   try {
     if (process.platform === 'win32') {
-      const r = spawnSync('clip', { input: text, encoding: 'utf8', windowsHide: true, timeout: 3000 });
-      if (r.status === 0) return true;
+      const r = spawnSync('clip.exe', [], { input: Buffer.from(text, 'utf16le'), windowsHide: true, timeout: 3000 });
+      if (!r.error && r.status === 0) return true;
     } else if (process.platform === 'darwin') {
-      const r = spawnSync('pbcopy', { input: text, encoding: 'utf8', timeout: 3000 });
-      if (r.status === 0) return true;
+      const r = spawnSync('pbcopy', [], { input: text, encoding: 'utf8', timeout: 3000 });
+      if (!r.error && r.status === 0) return true;
     } else {
       for (const [cmd, args] of [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]]) {
         const r = spawnSync(cmd, args, { input: text, encoding: 'utf8', timeout: 3000 });
-        if (r.status === 0) return true;
+        if (!r.error && r.status === 0) return true;
       }
     }
   } catch {}
-  return ok;
+  if (stdout?.write) {
+    try {
+      stdout.write(`\x1b]52;c;${Buffer.from(text, 'utf8').toString('base64')}\x07`);
+      return true;
+    } catch {}
+  }
+  return false;
 }
 
 export function extractCopyText(entries, prompt, mode = '') {
@@ -483,7 +540,6 @@ const ALIASES = new Map([
   ['?', '/help'],
 ]);
 
-// Parses `/cmd args` or `\cmd args` (only for known commands when starting with `\`, so Windows paths never collide).
 export function parseSlashCommand(prompt) {
   const trimmed = (prompt || '').trim();
   const m = /^([/\\])([a-z?]+)(?:\s+([\s\S]*))?$/i.exec(trimmed);
@@ -507,7 +563,6 @@ export function matchSlashSuggestions(prompt) {
   return SLASH_COMMANDS.filter((c) => c.cmd.slice(1).startsWith(q) || [...ALIASES.entries()].some(([a, target]) => target === c.cmd && a.startsWith(q))).slice(0, 6);
 }
 
-// Completes `@path/to/file` tokens at cursor against workspace files.
 export function completeAtFile(text, cursor, cwd) {
   const before = text.slice(0, cursor);
   const m = /(?:^|\s)@([^\s]*)$/.exec(before);
