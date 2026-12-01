@@ -11,6 +11,7 @@ import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushC
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 import {
   AGENT_COLOR,
+  TOOL_COLOR,
   SPINNERS,
   spinnerFrame,
   wrapText,
@@ -49,6 +50,7 @@ const CHIPS = ['agent', 'account', 'model', 'effort'];
 const NOTE_FROM = 12000;
 const MENU_MAX = 10;
 const MAX_PROMPT_ROWS = 7;
+const STEER_NOTE = '(The user sent this while you were working. You were paused after your last tool call so you could read it. Take it into account and carry on with the task.)';
 
 // SGR mouse report: ESC [ < button ; x ; y M (press/motion) or m (release). Ink may strip the ESC.
 const MOUSE_RE = /\x1b?\[<(\d+);(\d+);(\d+)([mM])/g;
@@ -194,8 +196,10 @@ export function chatLines(entries, width, { verboseTools = false } = {}) {
     else if (k === 'text' && toolAfter) step.add(i);
   }
 
+  let agentNow = null; // older saved chats have no agent on tool entries; use the turn's agent
   compact.forEach((e, i) => {
     const prev = compact[i - 1];
+    if (e.agent) agentNow = e.agent;
     if (e.kind === 'user') {
       if (out.length) out.push({ text: '', runs: [{ text: '' }] });
       wrapPlain(e.text, { bold: true, color: '#f8fafc', bg: '#334155' }, '❯ ', '  ');
@@ -217,7 +221,12 @@ export function chatLines(entries, width, { verboseTools = false } = {}) {
       }
     } else if (e.kind === 'tool') {
       const icon = e.collapsed ? '⎿' : '⏺';
-      wrapPlain(`${icon} ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { color: 'cyan', dim: true }, '  ', '    ');
+      const [nameC, detailC] = TOOL_COLOR[e.agent || agentNow] || ['cyan', 'cyan'];
+      const at = out.length;
+      wrapPlain(`${icon} ${e.tool}${e.detail ? `  ${e.detail}` : ''}`, { color: detailC }, '  ', '    ');
+      const head = `  ${icon} ${e.tool}`;
+      const first = out[at];
+      if (first?.text.startsWith(head)) first.runs = [{ text: head, color: nameC, bold: true }, { text: first.text.slice(head.length), color: detailC }];
     } else if (e.kind === 'error') {
       wrapPlain(`✗ ${e.text}`, { color: 'red' });
     } else {
@@ -351,7 +360,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const [scroll, setScroll] = useState(0);
   const [spinTick, setSpinTick] = useState(0);
 
-  const conv = useRef({ id: null, entries: [], session: null, last: null, running: null, queue: [], fresh: false, turn: null, status: '', startedAt: 0, toolCount: 0, tokens: { input: 0, cached: 0, output: 0 }, note: '', noteUpTo: 0 });
+  const conv = useRef({ id: null, entries: [], session: null, last: null, running: null, steer: [], fresh: false, turn: null, status: '', startedAt: 0, toolCount: 0, tokens: { input: 0, cached: 0, output: 0 }, note: '', noteUpTo: 0 });
   const histRef = useRef({ idx: -1, draft: '' });
   const dragRef = useRef(null);
   const screenMapRef = useRef({ rows: new Map(), promptRows: new Map(), promptCopy: new Map() });
@@ -452,12 +461,12 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   };
 
   const autoAccount = (t) => override.account === undefined && !findBoundProfile(cfg, t.agent, cwd) && cfg.defaults.account === 'auto';
-  const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined } = {}) => {
+  const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined, note = '' } = {}) => {
     const c = conv.current;
     if (c.turn) {
-      // Sent while an agent is working: queue it and send automatically when this turn ends.
-      (c.queue ||= []).push({ text, go: () => send(text, base, { auto, agentPinned }) });
-      c.entries.push({ kind: 'notice', text: `queued, sends when this reply ends: ${text}` });
+      // Sent while an agent is working: it reaches the agent as soon as its current tool call finishes.
+      (c.steer ||= []).push({ text, base, auto, agentPinned });
+      c.entries.push({ kind: 'notice', text: `↳ adding after the current step: ${text}` });
       setPrompt('');
       return rerender();
     }
@@ -474,7 +483,9 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
     if (!retry) c.userAt = c.entries.length;
     const prior = c.entries.slice(0, c.userAt);
     const ran = retry ? c.entries.slice(c.userAt + 1).filter((e) => e.kind === 'tool') : [];
-    const ask = ran.length ? `${text}
+    const ask = note ? `${text}
+
+${note}` : ran.length ? `${text}
 
 (The previous agent was cut off on a usage limit while doing this. It had already run: ${ran.map((e) => `${e.tool} ${e.detail || ''}`.trim()).join('; ')}. Check git diff and the files before you redo any of it.)` : text;
     if (!retry) c.entries.push({ kind: 'user', text });
@@ -506,7 +517,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
       if (e.tool) {
         c.toolCount = (c.toolCount || 0) + 1;
         c.status = `${e.tool}${e.detail ? ` ${e.detail.slice(0, 44)}` : ''}…`;
-        c.entries.push({ kind: 'tool', tool: e.tool, detail: e.detail });
+        c.entries.push({ kind: 'tool', tool: e.tool, detail: e.detail, agent: t.agent });
       }
       if (e.error) c.entries.push({ kind: 'error', text: e.error });
       if (e.tokens) {
@@ -523,6 +534,11 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
           c.fresh = true;
           c.entries.push({ kind: 'notice', text: `context ${c.ctxPct}%: the next message starts a fresh session with this conversation` });
         }
+      }
+      // A tool call just finished and the user has added a message: stop here and resume with it.
+      if (e.toolDone && c.steer?.length && !turn.stopped) {
+        c.steered = true;
+        turn.stop();
       }
       if (e.done) end();
       rerender();
@@ -557,7 +573,13 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
       }
       refreshNote();
       save();
-      if (!req && c.queue?.length) setTimeout(c.queue.shift().go, 0);
+      if (!req && c.steer?.length) {
+        const added = c.steer.splice(0);
+        const cut = c.steered;
+        c.steered = false;
+        const { base: b, auto: a, agentPinned: p } = added[0];
+        setTimeout(() => send(added.map((m) => m.text).join('\n\n'), b, { auto: a, agentPinned: p, note: cut ? STEER_NOTE : '' }), 0);
+      }
       rerender();
     };
     turn.on('exit', end);
@@ -590,7 +612,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
       session,
       last: lastTarget,
       running: null,
-      queue: [],
+      steer: [],
       fresh: false,
       turn: null,
       status: '',
@@ -739,6 +761,16 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
         ...usageLines,
       ].join('\n'));
     }
+    if (cmd === '/stop') {
+      const c = conv.current;
+      if (!c.turn) return flash('Nothing is running.');
+      // Messages not sent yet go back to the prompt box, so nothing is lost.
+      const added = (c.steer || []).splice(0).map((m) => m.text);
+      if (added.length) setInput((v) => { const t = [...added, v.text].filter(Boolean).join('\n'); return { text: t, pos: t.length }; });
+      c.turn.stop();
+      c.entries.push({ kind: 'notice', text: 'stopped. Send a message to carry on from here.' });
+      return rerender();
+    }
     if (cmd === '/usage') return addNotice(usageReport(cfg));
     if (cmd === '/doctor') return addNotice(`### Hydra doctor\n\`\`\`\n${doctorReport({ cfg })}\n\`\`\``);
     if (cmd === '/help') {
@@ -788,13 +820,13 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const elapsedSec = busy ? Math.round((Date.now() - (conv.current.startedAt || Date.now())) / 1000) : 0;
   const liveRow = busy && spin
     ? {
-        text: `${spin.glyph} ${runAgent} is working · ${elapsedSec}s${conv.current.status ? ` · ${conv.current.status}` : ''}${conv.current.toolCount ? ` · ${conv.current.toolCount} tools` : ''} · Esc stops it`,
+        text: `${spin.glyph} ${runAgent} is working · ${elapsedSec}s${conv.current.status ? ` · ${conv.current.status}` : ''}${conv.current.toolCount ? ` · ${conv.current.toolCount} tools` : ''} · /stop stops it`,
         runs: [
           { text: `${spin.glyph} `, color: spin.color, bold: true },
           { text: `${runAgent} is working · ${elapsedSec}s`, color: spin.color, bold: true },
           ...(conv.current.status ? [{ text: ` · ${conv.current.status}`, color: '#e2e8f0' }] : []),
           ...(conv.current.toolCount ? [{ text: ` · ${conv.current.toolCount} tools`, dim: true }] : []),
-          { text: ' · Esc stops it', dim: true },
+          { text: ' · /stop stops it', dim: true },
         ],
       }
     : null;
@@ -1011,18 +1043,9 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
     const c = conv.current;
     if (chatOn) {
       if (ev.kind === 'escape') {
-        if (c.turn) {
-          // Stopping also cancels queued messages and restores them to the prompt box rather than losing them.
-          const queued = (c.queue || []).map((q) => q.text);
-          c.queue = [];
-          if (queued.length) {
-            setInput((s) => {
-              const joined = [...queued, s.text].filter(Boolean).join('\n');
-              return { text: joined, pos: joined.length };
-            });
-          }
-          c.turn.stop();
-        } else setChatOn(false);
+        // Esc never stops a running agent (/stop does). When idle it returns to the home screen.
+        if (c.turn) flash('The agent is still working. Type /stop to stop it.');
+        else setChatOn(false);
         return;
       }
       if (ev.kind === 'pageUp') return scrollBy(Math.max(4, chatHeight - 2));
@@ -1113,7 +1136,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
       if (!parsed && prompt[cursor - 1] === '\\') {
         return setInput(({ text, pos }) => ({ text: `${text.slice(0, pos - 1)}\n${text.slice(pos)}`, pos }));
       }
-      if (parsed && (!c.turn || ['/copy', '/status', '/usage', '/tools', '/diff', '/note'].includes(parsed.cmd))) return runSlash(parsed);
+      if (parsed && (!c.turn || ['/stop', '/copy', '/status', '/usage', '/tools', '/diff', '/note'].includes(parsed.cmd))) return runSlash(parsed);
       if (!chatOn) openChat();
       if (prompt.trim()) send(prompt.trim());
       return;
@@ -1177,7 +1200,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   };
 
   const placeholder = chatOn
-    ? (busy ? 'Type the next message (queues automatically) · Esc stops the agent' : 'Message (/help for commands · @file to attach path)')
+    ? (busy ? 'Type to add to the task: it reaches the agent after its current step · /stop stops it' : 'Message (/help for commands · @file to attach path)')
     : 'Describe a task, /help for commands, or Enter to open chat';
 
   const promptRowsRendered = !prompt
@@ -1277,7 +1300,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
         toast || (effScroll > 0 ? `↑ ${effScroll} lines up · wheel / PgDn / End for latest  ·  ${nextLine()}` : nextLine())),
       h(Text, { dimColor: true, wrap: 'truncate' },
         focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · type to filter · ←→ Enter Esc`
-          : `Enter send · Shift/Alt+Enter newline · Wheel/PgUp scroll · Drag/Ctrl+Y copy · /effort /model /help · Esc ${busy ? 'stop' : 'home'}`));
+          : `Enter send · Shift/Alt+Enter newline · Wheel/PgUp scroll · Drag/Ctrl+Y copy · /effort /model /help · ${busy ? '/stop stops' : 'Esc home'}`));
   }
 
   const usageRows = AGENTS.reduce((n, a) => n + listAccounts(a, cfg).length, 0);

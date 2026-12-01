@@ -3,6 +3,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 export const AGENT_COLOR = { claude: '#d97757', codex: '#10a37f', agy: '#4285f4' };
+// Tool lines: [name, detail] shades of each provider colour, light enough to read on a dark background.
+export const TOOL_COLOR = { claude: ['#f0a585', '#c4876c'], codex: ['#4ade80', '#6fbf9c'], agy: ['#7fb0ff', '#7e9bcc'] };
 
 // Provider-specific pulsing glyphs and palettes for active turns.
 export const SPINNERS = {
@@ -513,7 +515,7 @@ export function collapseEntries(entries, { verbose = false } = {}) {
       const rest = group.slice(1);
       const details = [...new Set(rest.map((g) => (g.detail ? path.basename(g.detail.split(/\s+/)[0]) || g.detail : g.tool)).filter(Boolean))].slice(0, 4);
       const summary = details.length ? `${details.join(', ')}${rest.length > details.length ? ', …' : ''}` : `${rest.length} steps`;
-      out.push({ kind: 'tool', tool: `+${rest.length} more`, detail: `${summary}  (Ctrl+T to expand)`, collapsed: true });
+      out.push({ kind: 'tool', tool: `+${rest.length} more`, detail: `${summary}  (Ctrl+T to expand)`, collapsed: true, agent: group[0].agent });
     }
   }
   return out;
@@ -577,6 +579,7 @@ export const SLASH_COMMANDS = [
   { cmd: '/copy', args: '[code|all|prompt]', desc: 'Copy last reply, last code block, full chat, or prompt' },
   { cmd: '/resume', args: '[filter words]', desc: 'Search and resume saved Hydra chats & native sessions' },
   { cmd: '/new', args: '', desc: 'Start a fresh empty chat (/clear)' },
+  { cmd: '/stop', args: '', desc: 'Stop the running agent. Send a message to carry on' },
   { cmd: '/status', args: '', desc: 'Show target, context %, token/cache stats, and account usage' },
   { cmd: '/usage', args: '', desc: 'Show usage bars and reset times for every agent and account' },
   { cmd: '/diff', args: '', desc: 'Show git status and diff stat inline (0 tokens)' },

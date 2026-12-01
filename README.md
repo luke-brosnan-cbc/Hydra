@@ -53,7 +53,10 @@ The chat stays inside Hydra. Hydra runs each message through the agent's headles
 - If an agent or account runs out of usage during a reply, Hydra sends the same message to the next account. If that agent has no account left, Hydra sends the message to another agent, even if you picked the first agent by hand. The new agent gets the chat, the tool calls the first agent ran, and the git state. You do not type the prompt again. Set `HYDRA_FAILOVER=off` to stop this.
 - Once a chat passes 12k characters, Hydra updates the handover note in the background after each reply. It uses Claude Haiku first and falls back to an extractive summary if Claude is unavailable. Press Ctrl+O or run `/note` to inspect it.
 - When context passes 70% (set `HYDRA_THRESHOLD` to change it), the next message starts a fresh session with the handover note. Run `/compact` to do this at any time.
-- Esc stops a running reply. When idle, Esc returns to the home screen. Ctrl+C copies a highlighted selection, or quits when there is no selection.
+- You can type while the agent works. Your message does not wait for the whole reply. When the agent's current tool call finishes, Hydra pauses the agent and resumes the same session with your message added, so the agent takes it into account and carries on. A tool call is never cut off part way. If the agent runs no more tools, your message goes when the reply ends.
+- Run `/stop` to stop a running reply. Messages that were not sent yet go back to the prompt box. Send a message to carry on from where the agent stopped.
+- Esc does not stop the agent. When nothing is running, Esc returns to the home screen. Ctrl+C copies a highlighted selection, or quits when there is no selection.
+- Tool calls show in the provider's colours: orange shades for Claude, green for Codex and blue for Antigravity.
 
 ## Slash commands
 
@@ -70,6 +73,7 @@ Type `/` (or `\` before a command name) and press Tab to complete. If you press 
 | `/copy [code\|all\|prompt]` | Copy the last reply, last code block, full chat or current prompt. |
 | `/resume [words]` | Filter and open saved Hydra chats and native sessions. |
 | `/new` or `/clear` | Start a new empty chat. |
+| `/stop` | Stop the running agent. Unsent messages go back to the prompt box. |
 | `/status` | Show active target, context use, token cache hit rate and account loads. |
 | `/usage` or `/limits` | Show usage bars and reset times for every agent and account. |
 | `/diff` or `/git` | Show `git status` and `git diff --stat` inline without spending tokens. |

@@ -155,7 +155,7 @@ export function parseClaudeSession(filePath) {
       }
       for (const part of Array.isArray(row.message.content) ? row.message.content : []) {
         if (part?.type === 'tool_use') {
-          entries.push({ kind: 'tool', tool: part.name || 'tool', detail: extractToolDetail(part.input || {}) });
+          entries.push({ kind: 'tool', tool: part.name || 'tool', detail: extractToolDetail(part.input || {}), agent: 'claude' });
           if (part.input?.file_path && ['Edit', 'Write', 'NotebookEdit'].includes(part.name)) {
             filesTouched.add(part.input.file_path);
           }
@@ -225,7 +225,7 @@ export function parseCodexSession(filePath) {
       if (typeof args === 'string') {
         try { args = JSON.parse(args); } catch { args = { command: args }; }
       }
-      entries.push({ kind: 'tool', tool: /patch/i.test(name) ? 'edit' : /cmd|command|shell/i.test(name) ? 'shell' : name, detail: extractToolDetail(args) });
+      entries.push({ kind: 'tool', tool: /patch/i.test(name) ? 'edit' : /cmd|command|shell/i.test(name) ? 'shell' : name, detail: extractToolDetail(args), agent: 'codex' });
     } else if (row.type === 'event_msg' && row.payload?.type === 'token_count') {
       const info = row.payload.info;
       if (info?.last_token_usage?.total_tokens) {
@@ -298,7 +298,7 @@ export function parseAgySession(filePath) {
         const args = tc?.args || {};
         const name = AGY_TOOLS[rawName] || rawName;
         const detail = extractToolDetail(args);
-        entries.push({ kind: 'tool', tool: name, detail });
+        entries.push({ kind: 'tool', tool: name, detail, agent: 'agy' });
         const fp = String(args.Path ?? args.TargetFile ?? '').replace(/^"|"$/g, '');
         if (fp && (name === 'Edit' || name === 'Write')) filesTouched.add(fp);
       }

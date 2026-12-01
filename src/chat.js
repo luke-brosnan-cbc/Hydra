@@ -116,6 +116,8 @@ export function parseEvent(agent, o, state = {}) {
       }
       return out;
     }
+    // A tool result for the main agent: its tool call has finished, a safe point to add a message.
+    if (o.type === 'user' && !o.parent_tool_use_id && (o.message?.content || []).some?.((p) => p.type === 'tool_result')) return [{ toolDone: true }];
     if (o.type === 'rate_limit_event') return [{ usage: o.rate_limit_info }];
     if (o.type === 'result') {
       const out = (o.permission_denials || []).map((d) => ({ error: `not allowed: ${d.tool_name}` }));
@@ -131,7 +133,8 @@ export function parseEvent(agent, o, state = {}) {
     if (o.type === 'item.started' && it?.type === 'reasoning') return [{ status: 'Thinking…' }];
     if (o.type === 'item.completed' && it?.type === 'agent_message') return [{ text: `${it.text}\n` }];
     if (o.type === 'item.started' && it?.type === 'command_execution') return [{ tool: 'shell', detail: short(String(it.command || '')) }];
-    if (o.type === 'item.completed' && it?.type === 'file_change') return [{ tool: 'edit', detail: short((it.changes || []).map((c) => c.path).join(', ')) }];
+    if (o.type === 'item.completed' && it?.type === 'file_change') return [{ tool: 'edit', detail: short((it.changes || []).map((c) => c.path).join(', ')) }, { toolDone: true }];
+    if (o.type === 'item.completed' && ['command_execution', 'mcp_tool_call', 'web_search'].includes(it?.type)) return [{ toolDone: true }];
     if (o.type === 'item.started' && it?.type === 'mcp_tool_call') return [{ tool: `MCP:${it.tool || 'call'}`, detail: toolDetail(it.arguments || {}) }];
     if (o.type === 'item.started' && it?.type === 'web_search') return [{ tool: 'Web', detail: short(String(it.query || '')) }];
     if (o.type === 'turn.failed') return [{ error: o.error?.message || 'turn failed' }, { done: true }];
@@ -143,6 +146,9 @@ export function parseEvent(agent, o, state = {}) {
     const s = o.step_update;
     if (s) {
       if (s.step_type === 'agent_response') {
+        // The model is responding again, so the tool step before it has finished.
+        const after = state.toolOpen ? [{ toolDone: true }] : [];
+        state.toolOpen = false;
         const out = s.text_delta ? [{ text: s.text_delta }] : s.state === 'ACTIVE' ? [{ status: 'Thinking…' }] : [];
         const u = s.usage;
         if (u && (u.input_tokens || u.cache_read_tokens)) {
@@ -151,11 +157,12 @@ export function parseEvent(agent, o, state = {}) {
           const output = u.output_tokens || 0;
           out.push({ context: input + cached + output, tokens: { input, cached, output, thinking: u.thinking_tokens || 0 } });
         }
-        return out;
+        return [...after, ...out];
       }
       state.seen ??= new Set();
       if (!['user_input', 'system_message'].includes(s.step_type) && !state.seen.has(s.step_index)) {
         state.seen.add(s.step_index);
+        state.toolOpen = true;
         const rawName = s.tool_name || s.tool_info?.name || s.step_type;
         const name = AGY_TOOL_NAMES[rawName] || rawName;
         const detail = toolDetail(s.tool_info?.parameters || s.input || {});
@@ -205,10 +212,11 @@ export function runTurn(target, { prompt, resume, cwd, cfg = loadConfig(), hydra
   child.stderr.on('data', (d) => (errText = (errText + d).slice(-2000)));
   child.on('error', (err) => turn.emit('event', { error: `could not start ${cmd}: ${err.message}` }));
   child.on('close', (code) => {
-    if (!done && code) turn.emit('event', { error: errText.trim().split('\n').slice(-3).join(' ') || `${cmd} exited with code ${code}` });
+    if (!done && code && !turn.stopped) turn.emit('event', { error: errText.trim().split('\n').slice(-3).join(' ') || `${cmd} exited with code ${code}` });
     turn.emit('exit', code);
   });
   turn.stop = () => {
+    turn.stopped = true;
     if (process.platform === 'win32' && child.pid) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
     else child.kill();
   };

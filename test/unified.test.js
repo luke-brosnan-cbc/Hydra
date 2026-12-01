@@ -243,6 +243,13 @@ test('chat parses each agent\'s headless events into one shape', async () => {
   const { parseEvent } = await import('../src/chat.js');
   assert.deepEqual(parseEvent('claude', { type: 'system', subtype: 'init', session_id: 's1' }), [{ session: 's1' }]);
   assert.deepEqual(parseEvent('claude', { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'hi' } } }), [{ text: 'hi' }]);
+  // toolDone marks the safe point to add a message sent mid-task; a subagent's tool result is not one.
+  assert.deepEqual(parseEvent('claude', { type: 'user', message: { content: [{ type: 'tool_result' }] } }), [{ toolDone: true }]);
+  assert.deepEqual(parseEvent('claude', { type: 'user', parent_tool_use_id: 'x', message: { content: [{ type: 'tool_result' }] } }), []);
+  assert.deepEqual(parseEvent('codex', { type: 'item.completed', item: { type: 'command_execution' } }), [{ toolDone: true }]);
+  const agyState = {};
+  parseEvent('agy', { step_update: { step_type: 'run_command', step_index: 1 } }, agyState);
+  assert.deepEqual(parseEvent('agy', { step_update: { step_type: 'agent_response', text_delta: 'ok' } }, agyState), [{ toolDone: true }, { text: 'ok' }]);
   assert.deepEqual(parseEvent('claude', { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }] } }), [{ tool: 'Bash', detail: 'npm test' }]);
   assert.deepEqual(parseEvent('claude', { type: 'result', is_error: false, session_id: 's1' }), [{ session: 's1', done: true }]);
   assert.deepEqual(parseEvent('codex', { type: 'item.completed', item: { type: 'agent_message', text: '47' } }), [{ text: '47\n' }]);
@@ -656,11 +663,11 @@ test('the chat fits the screen, shows a spinner while working, and the wheel scr
   ui.unmount();
 });
 
-test('a message sent while the agent works is queued; the spinner names the agent that runs', async () => {
+test('a message sent mid-task reaches the agent after its current tool call; the spinner names the agent that runs', async () => {
   const { EventEmitter } = await import('node:events');
   const runs = [];
   const run = (target, opts) => {
-    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    const turn = Object.assign(new EventEmitter(), { stop() { turn.stopped = true; setTimeout(() => turn.emit('exit', 1), 0); } });
     runs.push({ target, prompt: opts.prompt, turn });
     return turn;
   };
@@ -672,11 +679,16 @@ test('a message sent while the agent works is queued; the spinner names the agen
     await type('one');
     await type('two');
     assert.equal(runs.length, 1, 'second message waits');
-    assert.match(ui.lastFrame(), /queued, sends when this reply ends: two/);
-    runs[0].turn.emit('event', { done: true });
+    assert.match(ui.lastFrame(), /adding after the current step: two/);
+    runs[0].turn.emit('event', { tool: 'Bash', detail: 'npm test' });
+    await tick();
+    assert.equal(runs.length, 1, 'never cut a tool call short');
+    runs[0].turn.emit('event', { toolDone: true });
+    await tick();
+    assert.ok(runs[0].turn.stopped, 'stops once the tool call is done');
     await tick();
     assert.equal(runs.length, 2);
-    assert.match(runs[1].prompt, /two/);
+    assert.match(runs[1].prompt, /two[\s\S]*paused after your last tool call/);
     runs[1].turn.emit('event', { done: true });
     await tick();
     // Pick codex in the agent picker: Tab, Enter opens the menu, Down to codex, Enter.
@@ -758,4 +770,18 @@ test('an agent you picked by hand that runs out hands the message to another age
   assert.match(calls[1].prompt, /do it$/);
   assert.match(ui.lastFrame(), /took over/);
   ui.unmount();
+});
+
+test('tool lines use the provider colours, falling back to the turn agent', async () => {
+  const { chatLines } = await import('../src/ui.js');
+  const { TOOL_COLOR } = await import('../src/format.js');
+  const lines = chatLines([
+    { kind: 'turn', agent: 'codex', text: 'codex' },
+    { kind: 'tool', tool: 'shell', detail: 'npm test' },
+    { kind: 'tool', tool: 'Bash', detail: 'ls', agent: 'claude' },
+  ], 80);
+  const tools = lines.filter((l) => l.text.includes('⏺'));
+  assert.deepEqual(tools.map((l) => l.runs[0].color), [TOOL_COLOR.codex[0], TOOL_COLOR.claude[0]]);
+  assert.equal(tools[0].runs[1].color, TOOL_COLOR.codex[1]);
+  assert.equal(tools[0].runs.map((r) => r.text).join(''), tools[0].text);
 });
