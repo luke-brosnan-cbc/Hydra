@@ -1,6 +1,6 @@
 import os from 'node:os';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { render, Box, Text, useInput, useApp, useStdout } from 'ink';
+import { render, Box, Text, useInput, useApp, useStdout, useStdin } from 'ink';
 import { AGENTS, loadConfig, listAccounts, findBoundProfile, modelLabel, refreshLiveModels } from './profiles.js';
 import { runTurn, handoffPrompt, transcriptText, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError, gitState, doctorReport } from './chat.js';
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
@@ -309,16 +309,24 @@ function ago(ms) {
   return m < 60 ? `${m}m` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
 }
 
-function normSelection(sel) {
+export function normSelection(sel) {
   if (!sel) return null;
   const { x1, y1, x2, y2 } = sel;
-  if (y1 < y2 || (y1 === y2 && x1 <= x2)) return { x1, y1, x2, y2 };
-  return { x1: x2, y1: y2, x2: x1, y2: y1 };
+  if (y1 < y2 || (y1 === y2 && x1 <= x2)) return { ...sel, x1, y1, x2, y2 };
+  return { ...sel, x1: x2, y1: y2, x2: x1, y2: y1 };
 }
 
 export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir() }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
+  // Ink drops the key name for keys like Ctrl+Home, so keep the raw bytes for decodeKey.
+  const { internal_eventEmitter: inputEvents } = useStdin();
+  const rawKey = useRef('');
+  useEffect(() => {
+    const keep = (chunk) => { rawKey.current = String(chunk); };
+    inputEvents?.prependListener('input', keep);
+    return () => inputEvents?.removeListener('input', keep);
+  }, [inputEvents]);
   const [cfg, setCfg] = useState(initialCfg);
   const [, setSize] = useState(0);
   useEffect(() => {
@@ -354,6 +362,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const [chatOn, setChatOn] = useState(false);
   const [verboseTools, setVerboseTools] = useState(false);
   const [mouseOn, setMouseOn] = useState(true);
+  const [dismissed, setDismissed] = useState(null);
   const [toast, setToast] = useState('');
   const [selection, setSelection] = useState(null);
   const [, bump] = useState(0);
@@ -792,13 +801,15 @@ ${note}` : ran.length ? `${text}
   const menuBoxRows = focus === 'menu' ? shownOpts.length + menuHeaderRows + (menuScroll + MENU_MAX < optsForChip.length ? 1 : 0) + 1 : 0;
   const menuFirstItemY = 3 + menuHeaderRows;
 
-  const promptInnerW = Math.max(12, panelW - 6);
+  const promptInnerW = Math.max(12, panelW - 7); // one column kept for the prompt scrollbar
   const wrappedPrompt = wrapPrompt(prompt, cursor, promptInnerW);
   const promptScroll = Math.max(0, Math.min(wrappedPrompt.row - MAX_PROMPT_ROWS + 1, wrappedPrompt.lines.length - MAX_PROMPT_ROWS));
   const visiblePromptLines = wrappedPrompt.lines.slice(promptScroll, promptScroll + MAX_PROMPT_ROWS);
 
-  const slashSuggestions = focus === 'prompt' ? matchSlashSuggestions(prompt) : [];
-  const fileSuggestions = focus === 'prompt' && !slashSuggestions.length ? completeAtFile(prompt, cursor, cwd) : [];
+  // Esc hides the suggestion list until the prompt text changes.
+  const suggestOn = focus === 'prompt' && prompt !== dismissed;
+  const slashSuggestions = suggestOn ? matchSlashSuggestions(prompt) : [];
+  const fileSuggestions = suggestOn && !slashSuggestions.length ? completeAtFile(prompt, cursor, cwd) : [];
   const suggestRows = slashSuggestions.length ? Math.min(4, slashSuggestions.length) + 1 : fileSuggestions.length ? Math.min(4, fileSuggestions.length) + 1 : 0;
 
   // Header 3 rows, prompt box (2 border + lines) + 1 marginTop = 3 + lines, next line 1, footer 1, plus 1 spare = rows - 9 - lines.
@@ -941,7 +952,7 @@ ${note}` : ran.length ? `${text}
       return;
     }
 
-    const ev = decodeKey(input, key);
+    const ev = decodeKey(input, { ...key, raw: key.raw ?? rawKey.current });
     if (ev.kind === 'noop') return;
 
     if (ev.kind === 'ctrl' && ev.ch === 'c') {
@@ -1041,6 +1052,7 @@ ${note}` : ran.length ? `${text}
 
     // Prompt focus
     const c = conv.current;
+    if (ev.kind === 'escape' && (slashSuggestions.length || fileSuggestions.length)) return setDismissed(prompt);
     if (chatOn) {
       if (ev.kind === 'escape') {
         // Esc never stops a running agent (/stop does). When idle it returns to the home screen.
@@ -1052,8 +1064,8 @@ ${note}` : ran.length ? `${text}
       if (ev.kind === 'pageDown') return scrollBy(-Math.max(4, chatHeight - 2));
       if (ev.kind === 'scrollUp') return scrollBy(3);
       if (ev.kind === 'scrollDown') return scrollBy(-3);
-      if (ev.kind === 'docHome') return setScroll(maxScroll);
-      if (ev.kind === 'docEnd') return setScroll(0);
+      if (ev.kind === 'docHome') return wrappedPrompt.lines.length > 1 ? setInput(({ text }) => ({ text, pos: 0 })) : setScroll(maxScroll);
+      if (ev.kind === 'docEnd') return wrappedPrompt.lines.length > 1 ? setInput(({ text }) => ({ text, pos: text.length })) : setScroll(0);
     } else if (ev.kind === 'escape') {
       return finish(null);
     }
@@ -1216,12 +1228,26 @@ ${note}` : ran.length ? `${text}
         const before = hasCur ? ln.text.slice(0, col) : ln.text;
         const curCh = hasCur ? (ln.text[col] ?? ' ') : '';
         const after = hasCur ? ln.text.slice(col + 1) : '';
+        // A drag in the prompt box: highlight it. Screen rows come from the last render's map.
+        const pSel = selection?.area === 'prompt' ? normSelection(selection) : null;
+        const y = pSel && [...screenMapRef.current.promptRows].find(([, r]) => r.line.start === ln.start)?.[0];
+        const span = y && y >= pSel.y1 && y <= pSel.y2
+          ? [y === pSel.y1 ? Math.max(0, pSel.x1 - panelX - 4) : 0, y === pSel.y2 ? Math.max(0, pSel.x2 - panelX - 3) : ln.text.length]
+          : null;
+        const total = wrappedPrompt.lines.length;
+        const thumb = Math.max(1, Math.round((MAX_PROMPT_ROWS * MAX_PROMPT_ROWS) / total));
+        const thumbTop = Math.round((promptScroll / Math.max(1, total - MAX_PROMPT_ROWS)) * (MAX_PROMPT_ROWS - thumb));
+        const onThumb = idx >= thumbTop && idx < thumbTop + thumb;
         return h(Box, { key: absRow, width: panelW - 4, justifyContent: 'flex-start' },
           h(Text, { color: absRow === 0 ? AGENT_COLOR[target.agent] : undefined, dimColor: absRow > 0 }, pfx),
           // Lines are pre-wrapped; truncate stops Ink re-wrapping a long pasted URL into a one-character column.
-          hasCur
-            ? h(Text, { wrap: 'truncate' }, before, h(Text, { inverse: true }, curCh), after)
-            : h(Text, { wrap: 'truncate' }, ln.text || ' '));
+          h(Box, { flexGrow: 1 },
+            span && span[1] > span[0]
+              ? renderStyledLine({ text: ln.text }, span)
+              : hasCur
+              ? h(Text, { wrap: 'truncate' }, before, h(Text, { inverse: true }, curCh), after)
+              : h(Text, { wrap: 'truncate' }, ln.text || ' ')),
+          total > MAX_PROMPT_ROWS ? h(Text, { color: onThumb ? AGENT_COLOR[target.agent] : undefined, dimColor: !onThumb }, onThumb ? '┃' : '│') : null);
       });
 
   const suggestBar = slashSuggestions.length

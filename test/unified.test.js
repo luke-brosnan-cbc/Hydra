@@ -583,6 +583,11 @@ test('chat scrolls via mouse wheel and PgUp/PgDn, formats Markdown, collapses to
   // Provider-specific spinner frames
   assert.notEqual(spinnerFrame('claude', 0).glyph, spinnerFrame('agy', 0).glyph);
   assert.equal(decodeKey('[27u', {}).kind, 'escape');
+  // Ink passes '' for Ctrl+Home and Ctrl+End; the raw bytes still decode.
+  assert.equal(decodeKey('', { ctrl: true, raw: '\x1b[1;5H' }).kind, 'docHome');
+  assert.equal(decodeKey('', { ctrl: true, raw: '\x1b[1;5F' }).kind, 'docEnd');
+  const { normSelection } = await import('../src/ui.js');
+  assert.deepEqual(normSelection({ x1: 9, y1: 4, x2: 2, y2: 1, area: 'chat', text: '' }), { x1: 2, y1: 1, x2: 9, y2: 4, area: 'chat', text: '' }, 'keeps area, so the highlight shows');
   assert.equal(decodeKey('[13;2u', {}).kind, 'newline');
 
   // Mouse wheel scrolling inside chat

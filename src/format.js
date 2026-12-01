@@ -84,7 +84,9 @@ export function editPrompt({ text, cur }, input, key = {}) {
 
 // Normalizes Kitty CSI-u, xterm modifyOtherKeys, and ANSI navigation sequences that Ink's parser misses.
 export function decodeKey(input = '', key = {}) {
-  const s = input.startsWith('\x1b') ? input.slice(1) : input;
+  // Ink passes '' for keys like Ctrl+Home; key.raw holds the bytes it dropped.
+  const src = input || (key.ctrl || key.meta ? key.raw || '' : '');
+  const s = src.startsWith('\x1b') ? src.slice(1) : src;
   if (isNewlineKey(input, key)) return { kind: 'newline' };
 
   const csiU = /^\[(\d+)(?:;(\d+)(?::\d+)?)?u$/.exec(s);
