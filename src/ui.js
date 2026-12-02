@@ -4,12 +4,12 @@ import path from 'node:path';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout, useStdin } from 'ink';
 import { AGENTS, getHydraHome, loadConfig, listAccounts, findBoundProfile, modelLabel, refreshLiveModels } from './profiles.js';
-import { runTurn, handoffPrompt, transcriptText, updateNote, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError, gitState, doctorReport } from './chat.js';
+import { runTurn, handoffPrompt, transcriptText, updateNote, nameChat, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError, gitState, doctorReport } from './chat.js';
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, forecast } from './usage.js';
 import { listSessions } from './adapters.js';
-import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning } from './chats.js';
+import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning, readNames, writeName, needsName, nameKey } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 import {
   AGENT_COLOR,
@@ -431,15 +431,38 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
     return () => clearInterval(id);
   }, [busy]);
 
+  const searching = find !== null;
+  const listRows = useMemo(() => sessions || [
+    ...listChats({ dir: chatDir, limit: searching ? 500 : 4 }).map((chat) => ({ chat, id: chat.id, provider: chat.last?.agent || 'claude', account: chat.last?.account, pct: 0, mtimeMs: Date.parse(chat.updatedAt), cwd: chat.cwd, from: chat.machine === os.hostname() ? '' : `[${chat.machine}] `, title: chat.title, users: chat.entries.filter((e) => e.kind === 'user').map((e) => e.text) })),
+    ...listSessions({ limit: searching ? 1000 : 6 }).map((s) => ({ ...s, users: s.messages.filter((m) => m.role === 'user').map((m) => m.text) })),
+  ], [sessions, chatOn, searching]);
+
+  // AI names (Haiku) for the rows on screen, made in the background and shared through the chats folder.
+  const [names, setNames] = useState(() => readNames(chatDir));
+  const naming = useRef(false);
+  useEffect(() => {
+    if (naming.current || process.env.HYDRA_TITLES === 'off') return;
+    const todo = listRows.slice(0, 10).filter((s) => s.users?.length && needsName(names[nameKey(s.id)], s.users.length));
+    if (!todo.length) return;
+    naming.current = true;
+    (async () => {
+      for (const s of todo) {
+        const title = await nameChat(s.users, { cfg });
+        if (!title) break; // Haiku not reachable: try again next time the list changes
+        try { writeName(s.id, title, s.users.length, chatDir); } catch {}
+        setNames((n) => ({ ...n, [nameKey(s.id)]: { title, messages: s.users.length } }));
+      }
+      naming.current = false;
+      pushChats(chatDir);
+    })();
+  }, [listRows]);
+
   const recent = useMemo(() => {
-    const all = find !== null;
-    const list = sessions || [
-      ...listChats({ dir: chatDir, limit: all ? 500 : 4 }).map((chat) => ({ chat, id: chat.id, provider: chat.last?.agent || 'claude', account: chat.last?.account, pct: 0, mtimeMs: Date.parse(chat.updatedAt), cwd: chat.cwd, title: `${chat.machine === os.hostname() ? '' : `[${chat.machine}] `}${chat.title}` })),
-      ...listSessions({ limit: all ? 1000 : 6 }),
-    ];
     const words = (find || '').toLowerCase().split(/\s+/).filter(Boolean);
-    return list.filter((s) => words.every((w) => [s.title, s.cwd, s.provider, s.account].join(' ').toLowerCase().includes(w)));
-  }, [sessions, chatOn, find]);
+    return listRows
+      .map((s) => ({ ...s, title: `${s.from || ''}${names[nameKey(s.id)]?.title || s.title}` }))
+      .filter((s) => words.every((w) => [s.title, s.cwd, s.provider, s.account].join(' ').toLowerCase().includes(w)));
+  }, [listRows, names, find]);
 
   const picks = useMemo(() => ({}), [cfg]);
   const warned = useMemo(() => new Set(), []);

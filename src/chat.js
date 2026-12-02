@@ -287,20 +287,36 @@ export function updateNote({ note = '', entries, cfg = loadConfig(), account = p
   const text = transcriptText(entries).slice(-30000);
   if (!text) return Promise.resolve(null);
   const prompt = `Current note:\n<note>\n${note || '(none yet)'}\n</note>\n\nNew messages:\n<messages>\n${text}\n</messages>`;
-  const args = ['-p', '--model', 'haiku', '--tools', '', '--no-session-persistence', '--setting-sources', 'local', '--strict-mcp-config', '--disable-slash-commands', '--system-prompt', NOTE_SYSTEM, '--output-format', 'json', '--', prompt];
+  return askHaiku(NOTE_SYSTEM, prompt, { cfg, account, cwd }).then((r) => r || extractiveNote(entries, note));
+}
+
+// One tool-less Haiku call on a Claude account. Resolves to the reply text, or null on any failure.
+function askHaiku(system, prompt, { cfg, account, cwd }) {
+  const args = ['-p', '--model', 'haiku', '--tools', '', '--no-session-persistence', '--setting-sources', 'local', '--strict-mcp-config', '--disable-slash-commands', '--system-prompt', system, '--output-format', 'json', '--', prompt];
   return new Promise((resolve) => {
     let out = '';
     const child = spawn('claude', args, { cwd, env: { ...process.env, ...accountEnv('claude', account, cfg) }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
     child.stdout.on('data', (d) => (out += d));
-    child.on('error', () => resolve(extractiveNote(entries, note)));
+    child.on('error', () => resolve(null));
     child.on('close', () => {
       try {
         const j = JSON.parse(out);
         if (!j.is_error && j.result?.trim()) return resolve(j.result.trim());
       } catch {}
-      resolve(extractiveNote(entries, note));
+      resolve(null);
     });
   });
+}
+
+const NAME_SYSTEM = 'You name chats so a user can find them in a list. Reply with only a title of 3 to 6 words that says what this chat is about. Name the project or topic and the task. No quotes. No full stop.';
+
+// A short distinctive name for a chat, from its user messages. Null if Haiku is not reachable.
+export async function nameChat(userTexts, { cfg = loadConfig(), account = pickAccount('claude', { cfg }), cwd = os.tmpdir() } = {}) {
+  if (!userTexts.length) return null;
+  const [first, ...rest] = userTexts;
+  const text = [first.slice(0, 3000), ...rest.slice(-4).map((t) => t.slice(0, 400))].join('\n---\n');
+  const name = await askHaiku(NAME_SYSTEM, `User messages:\n<messages>\n${text}\n</messages>`, { cfg, account, cwd });
+  return name ? name.split('\n')[0].replace(/^["'#*\s]+|["'.*\s]+$/g, '').slice(0, 60) || null : null;
 }
 
 export function gitState(cwd) {

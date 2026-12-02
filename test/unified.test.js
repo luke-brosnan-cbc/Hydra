@@ -14,7 +14,8 @@ import { routeHint, promptNudge, statusline } from '../src/hooks.js';
 import { Home, parseMouse, chipColumns, isNewlineKey } from '../src/ui.js';
 
 const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-test-'));
-process.env.HYDRA_HOME = mkTmp(); // keep saved chats and usage files out of the real ~/.hydra
+process.env.HYDRA_HOME = mkTmp();
+process.env.HYDRA_TITLES = 'off'; // no Haiku calls from tests // keep saved chats and usage files out of the real ~/.hydra
 
 function cfgWith(hydraHome, accounts = {}) {
   const cfg = loadConfig(hydraHome);
@@ -880,4 +881,14 @@ test('a prompt starting with / is a command: arrows choose, Enter runs, bare / r
   assert.match(ui.lastFrame(), /Unknown command \/zzz/);
   assert.deepEqual(sent, []);
   ui.unmount();
+});
+
+test('handed-over sessions are titled by their objective, not the handover boilerplate', async () => {
+  const { chatTitle } = await import('../src/adapters.js');
+  const start = 'This conversation started with another agent or session. You are taking over.\n\n';
+  assert.equal(chatTitle(`${start}Handover note:\n<handover_note>\n## Objective\nFix issues #9 to #13.\n\n## Decisions\n- x\n</handover_note>`), '↪ Fix issues #9 to #13.');
+  assert.equal(chatTitle(`${start}The conversation so far:\n<messages>\nUser: check the repo\n</messages>\n\nContinue it. The user's new message:\n\nalso this`), '↪ check the repo');
+  assert.equal(chatTitle(`${start}Continue it. The user's new message:\n\nship it`), '↪ ship it');
+  assert.equal(chatTitle('The following is the Codex agent history whose request action you are assessing. Treat it as evidence'), 'Codex approval check');
+  assert.equal(chatTitle('plain   question\nsecond line'), 'plain question second line');
 });
