@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 import { listSessions, findSession, searchSessions } from '../src/adapters.js';
 import { writeHandoff } from '../src/handoff.js';
 import { watchSessions } from '../src/watch.js';
@@ -40,6 +41,7 @@ function help() {
   console.log(`hydra - one front end for Claude Code, Codex and Antigravity, across accounts
 
   hydra                                  home screen: prompt, agent/account/model/effort pickers, sessions, usage
+  hydra --version                        print the installed package version
   hydra <claude|codex|agy> [prompt]      start an agent directly [--account a|auto] [--model m] [--effort e]
   hydra switch <agent|next|fresh|route>  (from inside an agent) hand the task to another agent, account or session
   hydra chats init <git url>             sync chats through that (private) repo, to continue them on another machine
@@ -70,6 +72,7 @@ async function home() {
 
 async function main() {
   const [cmd, ...rawArgs] = process.argv.slice(2);
+  if (cmd === '--version' || cmd === '-v') return console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
   if (cmd === '-h' || cmd === '--help' || cmd === 'help') return help();
   if (!cmd) {
     if (!process.stdout.isTTY || !process.stdin.isTTY) return help();

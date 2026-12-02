@@ -9,6 +9,7 @@ import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, forecast } from './usage.js';
 import { listSessions, chatTitle } from './adapters.js';
+import { checkForUpdate } from './update.js';
 import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning, readNames, writeName, needsName, nameKey } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 import {
@@ -352,7 +353,7 @@ export function normSelection(sel) {
 const SLASH_ROWS = 6;
 const recentCmdsFile = () => path.join(getHydraHome(), 'recent-commands.json');
 
-export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir() }) {
+export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir(), checkUpdate, setTerminalTitle, nameWriter = process.env.HYDRA_TITLES === 'off' ? null : nameChat }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   // Ink drops the key name for keys like Ctrl+Home, so keep the raw bytes for decodeKey.
@@ -364,6 +365,12 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
     return () => inputEvents?.removeListener('input', keep);
   }, [inputEvents]);
   const [cfg, setCfg] = useState(initialCfg);
+  const [updateNotice, setUpdateNotice] = useState('');
+  useEffect(() => {
+    let alive = true;
+    checkUpdate?.().then((message) => { if (alive && message) setUpdateNotice(message); });
+    return () => { alive = false; };
+  }, [checkUpdate]);
   const [, setSize] = useState(0);
   useEffect(() => {
     if (!stdout?.on) return undefined;
@@ -401,7 +408,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const [dismissed, setDismissed] = useState(null);
   const [slashPick, setSlashPick] = useState({ prompt: null, i: 0 }); // arrow-key choice in the / list
   const [recentCmds, setRecentCmds] = useState(() => {
-    try { return JSON.parse(fs.readFileSync(recentCmdsFile(), 'utf8')); } catch { return []; }
+    try { return [...new Set(JSON.parse(fs.readFileSync(recentCmdsFile(), 'utf8')).map((cmd) => cmd === '/quit' ? '/exit' : cmd))]; } catch { return []; }
   });
   const [toast, setToast] = useState('');
   const [selection, setSelection] = useState(null);
@@ -439,24 +446,31 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
 
   // AI names (Haiku) for the rows on screen, made in the background and shared through the chats folder.
   const [names, setNames] = useState(() => readNames(chatDir));
-  const naming = useRef(false);
-  const nameChats = (rows) => {
-    if (naming.current || process.env.HYDRA_TITLES === 'off') return;
-    const todo = rows.filter((s) => s.users?.length && needsName(names[nameKey(s.id)], s.users.length));
-    if (!todo.length) return;
-    naming.current = true;
-    (async () => {
-      for (const s of todo) {
-        const title = await nameChat(s.users, { cfg });
-        if (!title) break; // Haiku not reachable: try again later
-        try { writeName(s.id, title, s.users.length, chatDir); } catch {}
-        setNames((n) => ({ ...n, [nameKey(s.id)]: { title, messages: s.users.length } }));
-      }
-      naming.current = false;
+  const naming = useRef(new Set());
+  const nameOne = async ({ id, users }) => {
+    if (!nameWriter || naming.current.has(id) || !needsName(names[nameKey(id)], users?.length)) return true;
+    naming.current.add(id);
+    try {
+      const title = await nameWriter(users, { cfg });
+      if (!title) return false;
+      try { writeName(id, title, users.length, chatDir); } catch {}
+      setNames((n) => ({ ...n, [nameKey(id)]: { title, messages: users.length } }));
       pushChats(chatDir);
-    })();
+      return true;
+    } finally {
+      naming.current.delete(id);
+    }
   };
-  useEffect(() => nameChats(listRows.slice(0, 10)), [listRows]);
+  useEffect(() => {
+    if (chatOn || !nameWriter) return undefined;
+    let alive = true;
+    (async () => {
+      for (const row of listRows.slice(0, 10)) {
+        if (!alive || !await nameOne(row)) break;
+      }
+    })();
+    return () => { alive = false; };
+  }, [chatOn, listRows, nameWriter]);
 
   const recent = useMemo(() => {
     const words = (find || '').toLowerCase().split(/\s+/).filter(Boolean);
@@ -690,8 +704,6 @@ ${note}` : ran.length ? `${text}
 
   const save = () => {
     if (saveChat(conv.current, { cwd, dir: chatDir })) pushChats(chatDir);
-    const c = conv.current;
-    nameChats([{ id: c.id, users: c.entries.filter((e) => e.kind === 'user').map((e) => e.text) }]);
   };
   const openChat = (entries = [], session = null, lastTarget = null, saved = null) => {
     conv.current = {
@@ -725,7 +737,7 @@ ${note}` : ran.length ? `${text}
     const recentNext = [cmd, ...recentCmds.filter((x) => x !== cmd)];
     setRecentCmds(recentNext);
     try { fs.writeFileSync(recentCmdsFile(), JSON.stringify(recentNext)); } catch {}
-    if (cmd === '/quit') return finish(null);
+    if (cmd === '/exit') return finish(null);
     if (cmd === '/resume') {
       setChatOn(false);
       setFind(arg || '');
@@ -1365,7 +1377,13 @@ ${note}` : ran.length ? `${text}
     ...promptRowsRendered);
 
   const cc = conv.current;
-  const chatName = names[nameKey(cc.id)]?.title || (cc.session && names[nameKey(cc.session)]?.title) || chatTitle(cc.entries?.find((e) => e.kind === 'user')?.text);
+  const chatUsers = cc.entries.filter((e) => e.kind === 'user').map((e) => e.text);
+  const chatName = names[nameKey(cc.id)]?.title || (cc.session && names[nameKey(cc.session)]?.title) || chatTitle(chatUsers[0]);
+  useEffect(() => {
+    if (chatOn && !busy) void nameOne({ id: cc.id, users: chatUsers });
+  }, [chatOn, busy, cc.id, chatUsers.length, names[nameKey(cc.id)], nameWriter]);
+  const terminalTitle = chatOn && chatName ? chatName : 'Hydra';
+  useEffect(() => { setTerminalTitle?.(terminalTitle); }, [terminalTitle, setTerminalTitle]);
   const showHeaderLogo = (wantLogo = true) => wantLogo && spans[0][0] > LOGO[0].length + MARK_W + 5;
   const header = (wantLogo = true) => h(Box, { justifyContent: 'space-between', width: panelW },
     showHeaderLogo(wantLogo) ? h(Logo, { agent: conv.current.running?.agent || target.agent }) : h(Box),
@@ -1464,7 +1482,7 @@ ${note}` : ran.length ? `${text}
     h(Box, { flexDirection: 'column', marginTop: 1 }, h(Text, { bold: true }, 'Usage'), h(UsagePanel, { cfg })),
     h(Box, { marginTop: 1 },
       h(Text, { color: toast ? 'green' : undefined, dimColor: !toast, wrap: 'truncate' },
-        toast || (focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Wheel/↑↓ browse · Esc back'
+        toast || updateNotice || (focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Wheel/↑↓ browse · Esc back'
           : focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · type to filter · ←→ Enter Esc`
           : 'Enter start · Shift/Alt+Enter newline · Tab/click pickers · ↓ sessions · /effort /model /help · Esc quit'))));
   return h(Box, { paddingX: 1, width: columns }, panel);
@@ -1477,15 +1495,20 @@ export async function runHome(props = {}) {
   const tty = process.stdout.isTTY;
   // Alt-screen + button-motion SGR mouse (wheel scroll, click dropdowns, drag-to-copy) + Kitty CSI-u & modifyOtherKeys for Shift/Alt+Enter.
   if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1002h\x1b[?1006h\x1b[>4;1m\x1b[>1u');
-  const app = render(h(Home, { ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
+  const setTerminalTitle = tty ? (title) => process.stdout.write(terminalTitleSequence(title)) : undefined;
+  const app = render(h(Home, { checkUpdate: checkForUpdate, setTerminalTitle, ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
   try {
     await app.waitUntilExit();
   } finally {
-    if (tty) process.stdout.write('\x1b[<u\x1b[>4;0m\x1b[?1002l\x1b[?1006l\x1b[?1049l');
+    if (tty) process.stdout.write('\x1b[<u\x1b[>4;0m\x1b[?1002l\x1b[?1006l\x1b[?1049l' + terminalTitleSequence(''));
   }
   if (pullError) console.error(pullError);
   pushChats(chatsDir(), { wait: true });
   const warn = codeWarning(props.cwd || process.cwd());
   if (warn) console.error(warn);
   return result;
+}
+
+export function terminalTitleSequence(title) {
+  return `\x1b]0;${title.replace(/[\x00-\x1f\x7f-\x9f]/g, '')}\x07`;
 }

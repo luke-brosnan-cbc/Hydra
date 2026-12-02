@@ -295,7 +295,7 @@ function askHaiku(system, prompt, { cfg, account, cwd }) {
   const args = ['-p', '--model', 'haiku', '--tools', '', '--no-session-persistence', '--setting-sources', 'local', '--strict-mcp-config', '--disable-slash-commands', '--system-prompt', system, '--output-format', 'json', '--', prompt];
   return new Promise((resolve) => {
     let out = '';
-    const child = spawn('claude', args, { cwd, env: { ...process.env, ...accountEnv('claude', account, cfg) }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    const child = spawn('claude', args, { cwd, env: { ...process.env, ...accountEnv('claude', account, cfg) }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 30_000 });
     child.stdout.on('data', (d) => (out += d));
     child.on('error', () => resolve(null));
     child.on('close', () => {
@@ -308,7 +308,7 @@ function askHaiku(system, prompt, { cfg, account, cwd }) {
   });
 }
 
-const NAME_SYSTEM = 'You name chats so a user can find them in a list. Reply with only a title of 3 to 6 words that says what this chat is about. Name the project or topic and the task. No quotes. No full stop.';
+const NAME_SYSTEM = 'You name chats so a user can find them in a list. Reply with only a title of 3 to 6 words. Name the project or topic and the active task. If recent messages start a different task, name that task. No quotes. No full stop.';
 
 // A short distinctive name for a chat, from its user messages. Null if Haiku is not reachable.
 export async function nameChat(userTexts, { cfg = loadConfig(), account = pickAccount('claude', { cfg }), cwd = os.tmpdir() } = {}) {
