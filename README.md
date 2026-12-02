@@ -37,6 +37,7 @@ Run `hydra` in a project folder.
 - Type a task and press Enter to open the chat. Press Shift+Enter, Alt+Enter, Ctrl+Enter, or `\` then Enter to add a new line.
 - Type `@` and part of a path, then press Tab to complete project file names.
 - Press the down arrow or scroll the mouse wheel to browse recent sessions from any agent or account. Type `/resume` and press Enter to search every Hydra chat and native session on your machines.
+- Hydra names each session in the list with a short title, such as "Hydra Issues 9-13 and Failover". A Haiku call on your Claude account makes the name in the background. Until it is ready, the list shows the first message. For a session that continues a handover, the list shows `↪` and the handover's objective. Hydra makes a new name when a session has twice as many messages as it had when it was named. The names are saved in `~/.hydra/chats/titles`, so they sync with your chats. Set `HYDRA_TITLES=off` to stop this.
 
 ## The chat
 

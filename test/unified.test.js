@@ -14,7 +14,8 @@ import { routeHint, promptNudge, statusline } from '../src/hooks.js';
 import { Home, parseMouse, chipColumns, isNewlineKey } from '../src/ui.js';
 
 const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-test-'));
-process.env.HYDRA_HOME = mkTmp(); // keep saved chats and usage files out of the real ~/.hydra
+process.env.HYDRA_HOME = mkTmp();
+process.env.HYDRA_TITLES = 'off'; // no Haiku calls from tests // keep saved chats and usage files out of the real ~/.hydra
 
 function cfgWith(hydraHome, accounts = {}) {
   const cfg = loadConfig(hydraHome);

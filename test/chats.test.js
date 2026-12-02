@@ -9,6 +9,7 @@ import { render } from 'ink-testing-library';
 
 const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-chats-'));
 process.env.HYDRA_HOME = mkTmp();
+process.env.HYDRA_TITLES = 'off'; // no Haiku calls from tests
 // Temp repos have no remote host to take a git identity from.
 Object.assign(process.env, { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' });
 const { saveChat, listChats, resumeNotes, initChats, pullChats, pushChats } = await import('../src/chats.js');

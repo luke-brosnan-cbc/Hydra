@@ -112,3 +112,25 @@ export function codeWarning(cwd) {
   const parts = [s.dirty && 'uncommitted changes', unpushed].filter(Boolean);
   return parts.length ? `Hydra: ${cwd} has ${parts.join(' and ')}. Push them to continue on another machine.` : null;
 }
+
+export const nameKey = (id) => String(id).replace(/[^\w.-]/g, '_');
+
+// AI-made chat names, one file per chat so two machines never edit the same file.
+// They live in the chats folder, so they sync with the chats.
+export function readNames(dir = chatsDir()) {
+  const names = {};
+  const sub = path.join(dir, 'titles');
+  if (!fs.existsSync(sub)) return names;
+  for (const f of fs.readdirSync(sub).filter((n) => n.endsWith('.json'))) {
+    try { names[f.slice(0, -5)] = JSON.parse(fs.readFileSync(path.join(sub, f), 'utf8')); } catch {}
+  }
+  return names;
+}
+
+export function writeName(id, title, messages, dir = chatsDir()) {
+  fs.mkdirSync(path.join(dir, 'titles'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'titles', `${nameKey(id)}.json`), JSON.stringify({ title, messages }));
+}
+
+// Name a chat when it has none, or when it has twice the messages it had when named.
+export const needsName = (named, messages) => messages > 0 && (!named || messages >= 2 * named.messages);
