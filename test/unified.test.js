@@ -845,7 +845,7 @@ test('a prompt starting with / is a command: arrows choose, Enter runs, bare / r
   assert.equal(matchSlashSuggestions('/', ['/usage', '/diff'])[1].cmd, '/diff');
   assert.equal(matchSlashSuggestions('/lim')[0].cmd, '/usage');
   assert.equal(matchSlashSuggestions('/n', ['/note'])[0].cmd, '/note');
-  assert.equal(matchSlashSuggestions('/', []).length, 20);
+  assert.equal(matchSlashSuggestions('/', []).length, 21);
 
   const hydraHome = mkTmp();
   const cfg = loadConfig(hydraHome);
@@ -911,4 +911,35 @@ test('an open chat shows its name in the header', async () => {
   await tick();
   assert.match(ui.lastFrame().split('\n').slice(0, 3).join('\n'), /fix the login bug  ·  hydra-test-/);
   ui.unmount();
+});
+
+test('cost ledger: each agent reports its spend, and /cost totals it per chat', async () => {
+  const { parseEvent } = await import('../src/chat.js');
+  const { record, readLedger, totals, costReport, estimateSaved, priceUsd } = await import('../src/ledger.js');
+  const claude = parseEvent('claude', { type: 'result', session_id: 's', total_cost_usd: 0.5, modelUsage: { 'claude-haiku-5-5': { inputTokens: 2, cacheCreationInputTokens: 98, cacheReadInputTokens: 400, outputTokens: 10 }, 'claude-sonnet-5-5': { inputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 100, outputTokens: 5 } } });
+  assert.deepEqual(claude.find((e) => e.spend).spend, { model: 'claude-haiku-5-5', input: 100, cached: 500, output: 15, usd: 0.5 });
+  const codex = parseEvent('codex', { type: 'turn.completed', usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 7 } });
+  assert.deepEqual(codex[0].spend, { input: 200, cached: 800, output: 7 });
+  const state = {};
+  parseEvent('agy', { step_update: { step_type: 'agent_response', step_index: 1, usage: { input_tokens: 10, output_tokens: 1 } } }, state);
+  parseEvent('agy', { step_update: { step_type: 'agent_response', step_index: 1, usage: { input_tokens: 10, output_tokens: 3 } } }, state);
+  parseEvent('agy', { step_update: { step_type: 'agent_response', step_index: 2, usage: { input_tokens: 20, cache_read_tokens: 5, output_tokens: 2, thinking_tokens: 4 } } }, state);
+  const agy = parseEvent('agy', { event: 'result', result: { status: 'SUCCESS', conversation_id: 'c' } }, state);
+  assert.deepEqual(agy.find((e) => e.spend).spend, { input: 30, cached: 5, output: 9 });
+
+  const home = mkTmp();
+  assert.equal(priceUsd('gpt-x', { input: 1e6 }, home), null);
+  fs.writeFileSync(path.join(home, 'prices.json'), JSON.stringify({ 'gpt-x': { input: 2, cached: 0.5, output: 8 } }));
+  assert.equal(priceUsd('gpt-x', { input: 1e6, cached: 2e6, output: 1e6 }, home), 11);
+  // 3 calls of 10k context each, with 20k carried away by an earlier fresh start: 60k tokens not re-read, twice the turn's cost.
+  assert.deepEqual(estimateSaved({ usd: 0.3, input: 6000, cached: 24000, calls: 3, carried: 20000 }), { tokens: 60000, usd: 0.6 });
+  record({ chat: 'a', agent: 'claude', input: 100, cached: 500, output: 15, usd: 0.5, savedTokens: 10, savedUsd: 0.1 }, home);
+  record({ chat: 'b', agent: 'codex', input: 200, cached: 800, output: 7, usd: null }, home);
+  const rows = readLedger(home);
+  assert.equal(totals(rows, (r) => r.chat === 'a').usd, 0.5);
+  assert.equal(totals(rows).unpriced, 1);
+  const report = costReport('a', { rows });
+  assert.match(report, /This chat\*\*: \$0\.500 · 1 turns/);
+  assert.match(report, /Hydra saved about 10 tokens/);
+  assert.match(report, /codex\*\*: no price/);
 });

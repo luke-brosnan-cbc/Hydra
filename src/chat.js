@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { AGENTS, accountEnv, getHydraHome, loadConfig, listAccounts } from './profiles.js';
 import { accountRoots, parseCodexSession } from './adapters.js';
 import { claudeLaunchSettings } from './launch.js';
+import { record } from './ledger.js';
 import { recordClaudeUsage, readUsage, loadOf, pickAccount } from './usage.js';
 
 // Hydra's own chat: each message runs the agent headless (no screen of its own) and streams events back.
@@ -128,6 +129,12 @@ export function parseEvent(agent, o, state = {}) {
     if (o.type === 'result') {
       const out = (o.permission_denials || []).map((d) => ({ error: `not allowed: ${d.tool_name}` }));
       if (o.is_error) out.push({ error: String(o.result || o.subtype || 'failed') });
+      // The turn's spend across every model it used, subagents included.
+      const mu = Object.entries(o.modelUsage || {});
+      if (mu.length) {
+        const sum = (f) => mu.reduce((n, [, m]) => n + (m[f] || 0), 0);
+        out.push({ spend: { model: mu[0][0], input: sum('inputTokens') + sum('cacheCreationInputTokens'), cached: sum('cacheReadInputTokens'), output: sum('outputTokens'), usd: o.total_cost_usd ?? null } });
+      }
       return [...out, { session: o.session_id, done: true }];
     }
     return [];
@@ -148,7 +155,12 @@ export function parseEvent(agent, o, state = {}) {
     if (o.type === 'item.started' && it?.type === 'mcp_tool_call') return [{ tool: `MCP:${it.tool || 'call'}`, detail: toolDetail(it.arguments || {}) }];
     if (o.type === 'item.started' && it?.type === 'web_search') return [{ tool: 'Web', detail: short(String(it.query || '')) }];
     if (o.type === 'turn.failed') return [{ error: o.error?.message || 'turn failed' }, { done: true }];
-    if (o.type === 'turn.completed') return [{ done: true }];
+    if (o.type === 'turn.completed') {
+      const u = o.usage || {};
+      // Codex counts cached tokens inside input_tokens.
+      const spend = { input: (u.input_tokens || 0) - (u.cached_input_tokens || 0), cached: u.cached_input_tokens || 0, output: u.output_tokens || 0 };
+      return [...(o.usage ? [{ spend }] : []), { done: true }];
+    }
     return [];
   }
   if (agent === 'agy') {
@@ -162,6 +174,7 @@ export function parseEvent(agent, o, state = {}) {
         const out = s.text_delta ? [{ text: s.text_delta }] : s.state === 'ACTIVE' ? [{ status: 'Thinking…' }] : [];
         const u = s.usage;
         if (u && (u.input_tokens || u.cache_read_tokens)) {
+          (state.spent ??= {})[s.step_index] = u; // agy repeats a step's usage, so keep the last per step
           const input = u.input_tokens || 0;
           const cached = u.cache_read_tokens || 0;
           const output = u.output_tokens || 0;
@@ -182,7 +195,10 @@ export function parseEvent(agent, o, state = {}) {
     }
     if (o.event === 'result') {
       const r = o.result || {};
-      return [...(r.status && r.status !== 'SUCCESS' ? [{ error: r.error || r.status }] : []), { session: r.conversation_id, done: true }];
+      const us = Object.values(state.spent || {});
+      const sum = (f) => us.reduce((n, u) => n + (u[f] || 0), 0);
+      const spend = us.length ? [{ spend: { input: sum('input_tokens'), cached: sum('cache_read_tokens'), output: sum('output_tokens') + sum('thinking_tokens') } }] : [];
+      return [...(r.status && r.status !== 'SUCCESS' ? [{ error: r.error || r.status }] : []), ...spend, { session: r.conversation_id, done: true }];
     }
     return [];
   }
@@ -301,6 +317,9 @@ function askHaiku(system, prompt, { cfg, account, cwd }) {
     child.on('close', () => {
       try {
         const j = JSON.parse(out);
+        const u = j.usage || {};
+        // Hydra's own calls (notes, names) cost money too, so /cost and the bench count them.
+        record({ chat: 'hydra', agent: 'claude', account, model: 'haiku', input: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0), cached: u.cache_read_input_tokens || 0, output: u.output_tokens || 0, usd: j.total_cost_usd ?? null });
         if (!j.is_error && j.result?.trim()) return resolve(j.result.trim());
       } catch {}
       resolve(null);

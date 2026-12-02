@@ -8,6 +8,7 @@ import { runTurn, handoffPrompt, transcriptText, updateNote, nameChat, contextWi
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, forecast } from './usage.js';
+import { record, priceUsd, estimateSaved, costReport } from './ledger.js';
 import { listSessions, chatTitle } from './adapters.js';
 import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning, readNames, writeName, needsName, nameKey } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
@@ -579,6 +580,7 @@ ${note}` : ran.length ? `${text}
     const turn = run(t, { prompt: same ? ask : handoffPrompt({ ...c, entries: prior }, ask, { cwd }), resume: same ? c.session : null, cwd, cfg, signalFile });
     c.turn = turn;
     let limited = false;
+    let firstCall = true;
     turn.on('event', (e) => {
       if ((e.error && isLimitError(e.error)) || e.usage?.status === 'rejected') limited = true;
       const lastEntry = c.entries[c.entries.length - 1];
@@ -596,6 +598,12 @@ ${note}` : ran.length ? `${text}
       }
       if (e.error) c.entries.push({ kind: 'error', text: e.error });
       if (e.todos) c.todos = e.todos;
+      if (e.spend) {
+        const sp = { ...e.spend, model: e.spend.model || t.model || null };
+        sp.usd ??= priceUsd(sp.model, sp);
+        const saved = estimateSaved({ ...sp, calls: 1 + (c.toolCount || 0), carried: c.carried || 0 });
+        record({ chat: c.id, agent: t.agent, account: t.account, ...sp, savedTokens: saved.tokens, savedUsd: saved.usd });
+      }
       if (e.tokens) {
         c.tokens = {
           input: (c.tokens?.input || 0) + (e.tokens.input || 0),
@@ -604,6 +612,10 @@ ${note}` : ran.length ? `${text}
         };
       }
       if (e.context) {
+        // A fresh session started: the context it left behind is what Hydra keeps out of every later call.
+        if (firstCall && !same && c.lastContext) c.carried = (c.carried || 0) + Math.max(0, c.lastContext - e.context);
+        firstCall = false;
+        c.lastContext = e.context;
         const pct = (100 * e.context) / (e.window || contextWindow(t, e.context));
         c.ctxPct = Math.round(pct);
         if (pct >= Number(process.env.HYDRA_THRESHOLD || 70) && !c.fresh) {
@@ -834,6 +846,7 @@ ${note}` : ran.length ? `${text}
       const g = gitState(cwd);
       return addNotice(g ? `Git state (${cwd}):\n\`\`\`\n${g}\n\`\`\`` : `No git repository or changes in ${cwd}.`);
     }
+    if (cmd === '/cost') return addNotice(costReport(c.id));
     if (cmd === '/status') {
       const tok = c.tokens || { input: 0, cached: 0, output: 0 };
       const totalIn = tok.input + tok.cached;
@@ -1237,7 +1250,7 @@ ${note}` : ran.length ? `${text}
       if (!parsed && prompt[cursor - 1] === '\\') {
         return setInput(({ text, pos }) => ({ text: `${text.slice(0, pos - 1)}\n${text.slice(pos)}`, pos }));
       }
-      if (parsed && (!c.turn || ['/stop', '/copy', '/status', '/usage', '/tools', '/diff', '/note'].includes(parsed.cmd))) return runSlash(parsed);
+      if (parsed && (!c.turn || ['/stop', '/copy', '/status', '/cost', '/usage', '/tools', '/diff', '/note'].includes(parsed.cmd))) return runSlash(parsed);
       if (parsed) return flash(`${parsed.cmd} waits until the agent finishes. Type /stop to stop it.`);
       if (prompt.startsWith('/')) return flash(`Unknown command ${prompt.split(/\s/)[0]}. Start with a space to send it as chat.`);
       if (!chatOn) openChat();
