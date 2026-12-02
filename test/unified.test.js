@@ -892,3 +892,23 @@ test('handed-over sessions are titled by their objective, not the handover boile
   assert.equal(chatTitle('The following is the Codex agent history whose request action you are assessing. Treat it as evidence'), 'Codex approval check');
   assert.equal(chatTitle('plain   question\nsecond line'), 'plain question second line');
 });
+
+test('an open chat shows its name in the header', async () => {
+  const { EventEmitter } = await import('node:events');
+  const hydraHome = mkTmp();
+  const cfg = loadConfig(hydraHome);
+  const run = () => {
+    const turn = Object.assign(new EventEmitter(), { stop() {} });
+    setTimeout(() => turn.emit('event', { done: true }), 10);
+    return turn;
+  };
+  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], run, noteWriter: async () => null }));
+  const tick = () => new Promise((r) => setTimeout(r, 60));
+  await tick();
+  for (const ch of 'fix the login bug') { ui.stdin.write(ch); await tick(); }
+  ui.stdin.write('\r');
+  await tick();
+  await tick();
+  assert.match(ui.lastFrame().split('\n').slice(0, 3).join('\n'), /fix the login bug  ·  hydra-test-/);
+  ui.unmount();
+});

@@ -8,7 +8,7 @@ import { runTurn, handoffPrompt, transcriptText, updateNote, nameChat, contextWi
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, forecast } from './usage.js';
-import { listSessions } from './adapters.js';
+import { listSessions, chatTitle } from './adapters.js';
 import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning, readNames, writeName, needsName, nameKey } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 import {
@@ -440,22 +440,23 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   // AI names (Haiku) for the rows on screen, made in the background and shared through the chats folder.
   const [names, setNames] = useState(() => readNames(chatDir));
   const naming = useRef(false);
-  useEffect(() => {
+  const nameChats = (rows) => {
     if (naming.current || process.env.HYDRA_TITLES === 'off') return;
-    const todo = listRows.slice(0, 10).filter((s) => s.users?.length && needsName(names[nameKey(s.id)], s.users.length));
+    const todo = rows.filter((s) => s.users?.length && needsName(names[nameKey(s.id)], s.users.length));
     if (!todo.length) return;
     naming.current = true;
     (async () => {
       for (const s of todo) {
         const title = await nameChat(s.users, { cfg });
-        if (!title) break; // Haiku not reachable: try again next time the list changes
+        if (!title) break; // Haiku not reachable: try again later
         try { writeName(s.id, title, s.users.length, chatDir); } catch {}
         setNames((n) => ({ ...n, [nameKey(s.id)]: { title, messages: s.users.length } }));
       }
       naming.current = false;
       pushChats(chatDir);
     })();
-  }, [listRows]);
+  };
+  useEffect(() => nameChats(listRows.slice(0, 10)), [listRows]);
 
   const recent = useMemo(() => {
     const words = (find || '').toLowerCase().split(/\s+/).filter(Boolean);
@@ -689,6 +690,8 @@ ${note}` : ran.length ? `${text}
 
   const save = () => {
     if (saveChat(conv.current, { cwd, dir: chatDir })) pushChats(chatDir);
+    const c = conv.current;
+    nameChats([{ id: c.id, users: c.entries.filter((e) => e.kind === 'user').map((e) => e.text) }]);
   };
   const openChat = (entries = [], session = null, lastTarget = null, saved = null) => {
     conv.current = {
@@ -1361,13 +1364,17 @@ ${note}` : ran.length ? `${text}
   const promptBox = h(Box, { width: panelW, flexDirection: 'column', borderStyle: 'round', borderColor: focus === 'prompt' ? AGENT_COLOR[target.agent] : 'gray', paddingX: 1, marginTop: 1, alignItems: 'flex-start' },
     ...promptRowsRendered);
 
+  const cc = conv.current;
+  const chatName = names[nameKey(cc.id)]?.title || (cc.session && names[nameKey(cc.session)]?.title) || chatTitle(cc.entries?.find((e) => e.kind === 'user')?.text);
   const showHeaderLogo = (wantLogo = true) => wantLogo && spans[0][0] > LOGO[0].length + MARK_W + 5;
   const header = (wantLogo = true) => h(Box, { justifyContent: 'space-between', width: panelW },
     showHeaderLogo(wantLogo) ? h(Logo, { agent: conv.current.running?.agent || target.agent }) : h(Box),
     h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
       chipBar,
       h(Text, { dimColor: true }, route ? `set by route: ${route.name}` : Object.keys(override).length ? 'set by you' : last ? 'kept from this chat' : 'from ~/.hydra/config.json'),
-      h(Text, { dimColor: true, wrap: 'truncate-start' }, cwd.slice(-Math.max(20, panelW - 4)))));
+      chatOn && chatName
+        ? h(Text, { wrap: 'truncate' }, h(Text, { bold: true, color: AGENT_COLOR[target.agent] }, chatName), h(Text, { dimColor: true }, `  ·  ${path.basename(cwd) || cwd}`))
+        : h(Text, { dimColor: true, wrap: 'truncate-start' }, cwd.slice(-Math.max(20, panelW - 4)))));
 
   const rowMap = new Map();
   const promptRowMap = new Map();
