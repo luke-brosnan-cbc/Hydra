@@ -9,7 +9,6 @@ import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, forecast } from './usage.js';
 import { listSessions, chatTitle } from './adapters.js';
-import { checkForUpdate } from './update.js';
 import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning, readNames, writeName, needsName, nameKey } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 import {
@@ -353,7 +352,7 @@ export function normSelection(sel) {
 const SLASH_ROWS = 6;
 const recentCmdsFile = () => path.join(getHydraHome(), 'recent-commands.json');
 
-export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir(), checkUpdate, setTerminalTitle, nameWriter = process.env.HYDRA_TITLES === 'off' ? null : nameChat }) {
+export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir(), updateNotice = '', setTerminalTitle, nameWriter = process.env.HYDRA_TITLES === 'off' ? null : nameChat }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   // Ink drops the key name for keys like Ctrl+Home, so keep the raw bytes for decodeKey.
@@ -365,12 +364,6 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
     return () => inputEvents?.removeListener('input', keep);
   }, [inputEvents]);
   const [cfg, setCfg] = useState(initialCfg);
-  const [updateNotice, setUpdateNotice] = useState('');
-  useEffect(() => {
-    let alive = true;
-    checkUpdate?.().then((message) => { if (alive && message) setUpdateNotice(message); });
-    return () => { alive = false; };
-  }, [checkUpdate]);
   const [, setSize] = useState(0);
   useEffect(() => {
     if (!stdout?.on) return undefined;
@@ -1482,10 +1475,11 @@ ${note}` : ran.length ? `${text}
     h(Box, { flexDirection: 'column', marginTop: 1 }, h(Text, { bold: true }, 'Usage'), h(UsagePanel, { cfg })),
     h(Box, { marginTop: 1 },
       h(Text, { color: toast ? 'green' : undefined, dimColor: !toast, wrap: 'truncate' },
-        toast || updateNotice || (focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Wheel/↑↓ browse · Esc back'
+        toast || (focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Wheel/↑↓ browse · Esc back'
           : focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · type to filter · ←→ Enter Esc`
           : 'Enter start · Shift/Alt+Enter newline · Tab/click pickers · ↓ sessions · /effort /model /help · Esc quit'))));
-  return h(Box, { paddingX: 1, width: columns }, panel);
+  return h(Box, { paddingX: 1, width: columns, flexDirection: 'column' }, panel,
+    updateNotice && h(Text, { dimColor: true, wrap: 'truncate' }, updateNotice));
 }
 
 // Full-screen home. Resolves with { kind, target, prompt?, session? } or null when the user quits.
@@ -1496,7 +1490,7 @@ export async function runHome(props = {}) {
   // Alt-screen + button-motion SGR mouse (wheel scroll, click dropdowns, drag-to-copy) + Kitty CSI-u & modifyOtherKeys for Shift/Alt+Enter.
   if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1002h\x1b[?1006h\x1b[>4;1m\x1b[>1u');
   const setTerminalTitle = tty ? (title) => process.stdout.write(terminalTitleSequence(title)) : undefined;
-  const app = render(h(Home, { checkUpdate: checkForUpdate, setTerminalTitle, ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
+  const app = render(h(Home, { setTerminalTitle, ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
   try {
     await app.waitUntilExit();
   } finally {

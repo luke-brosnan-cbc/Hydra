@@ -8,6 +8,7 @@ Hydra hands off before the context gets large and turns off auto-compaction. A l
 
 - Node.js 20 or newer
 - `claude`, `codex` or `agy` on your PATH
+- GitHub CLI (`gh`) signed in with access to the private Hydra repo for release updates, plus npm and tar
 
 ## Install
 
@@ -27,11 +28,22 @@ hydra sync-skills   # install the handoff and hydra-switch skills for every agen
 hydra doctor        # check installed CLIs, hooks, skills and accounts
 ```
 
+To publish a stable release, bump the version in `package.json` and `package-lock.json`, run `npm test`, and push the commit to `main`. From that commit, archive the tracked source and publish it with the matching version tag. For example, in PowerShell:
+
+```powershell
+$version = node -p 'require("./package.json").version'
+$releaseCommit = git rev-parse HEAD
+$releaseDir = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) "hydra-release-$([guid]::NewGuid())")
+$releaseAsset = Join-Path $releaseDir.FullName "hydra.tar.gz"
+git archive --format=tar.gz --output=$releaseAsset $releaseCommit
+gh release create "v$version" $releaseAsset --target $releaseCommit --title "Hydra v$version" --generate-notes --latest
+```
+
 ## The home screen
 
 Run `hydra` in a project folder.
 
-- On startup, Hydra checks its install checkout against `origin/main` in the background. The home screen shows both commit IDs when they differ and the checkout does not already contain the remote commit. Update your Hydra checkout with `git pull --ff-only`. Run `hydra --version` to see the installed package version.
+- On startup, Hydra checks GitHub for the latest stable release. It installs newer versions into `~/.hydra/releases` and uses the new version for that launch. If GitHub or the install is unavailable, it starts the newest installed version and reports the outcome. Run `hydra --version` to see the active version or `hydra --update` to check without opening a chat. Set `HYDRA_UPDATE=off` to run the checkout directly during development.
 - Hydra sends the active chat name to the terminal. In VS Code, set `"terminal.integrated.tabs.title": "${sequence}"` to show it in the terminal sidebar. An empty chat uses `Hydra` as its terminal title. Use `/new` when starting a separate task.
 - The top right shows four pickers: `agent`, `account`, `model` and `effort`. `main` is your normal login, and `auto` picks the account with the most usage left. `default` means the agent's own default.
 - Click a picker to open it. Click it again, or click outside, to close it. You can also press Tab, use the arrow keys or mouse wheel, type to filter long model lists, and press Enter. Ctrl+R resets the pickers to automatic.

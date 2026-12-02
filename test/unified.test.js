@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import React from 'react';
 import { render } from 'ink-testing-library';
 
@@ -13,7 +12,7 @@ import { buildLaunch, resolveSwitch, supervise, requestSwitch } from '../src/lau
 import { loadConfig } from '../src/profiles.js';
 import { routeHint, promptNudge, statusline } from '../src/hooks.js';
 import { Home, parseMouse, chipColumns, isNewlineKey, terminalTitleSequence } from '../src/ui.js';
-import { checkForUpdate } from '../src/update.js';
+import { selectRelease } from '../src/update.js';
 
 const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-test-'));
 process.env.HYDRA_HOME = mkTmp();
@@ -909,12 +908,12 @@ test('chat names update the terminal title and a fresh chat resets it', async ()
     cfg, cwd: hydraHome, chatDir: path.join(hydraHome, 'chats'), sessions: [], run,
     noteWriter: async () => null,
     nameWriter: async () => 'Login Bug Fix',
-    checkUpdate: async () => 'Hydra main is at f2bfd11.',
+    updateNotice: 'Hydra v0.1.2 · Latest stable release',
     setTerminalTitle: (title) => titles.push(title),
   }));
   const tick = () => new Promise((r) => setTimeout(r, 60));
   await tick();
-  assert.match(ui.lastFrame(), /Hydra main is at f2bfd11/);
+  assert.match(ui.lastFrame(), /Hydra v0\.1\.2 · Latest stable release/);
   for (const ch of 'fix the login bug') { ui.stdin.write(ch); await tick(); }
   ui.stdin.write('\r');
   await tick();
@@ -929,22 +928,39 @@ test('chat names update the terminal title and a fresh chat resets it', async ()
   ui.unmount();
 });
 
-test('startup checks the remote main commit without changing the checkout', async () => {
-  const remote = mkTmp();
-  const install = mkTmp();
-  const git = (dir, ...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  const commit = (dir, message) => git(dir, '-c', 'user.name=Hydra Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', message);
-  git(remote, 'init', '-b', 'main');
-  commit(remote, 'initial');
-  git(install, 'clone', remote, '.');
-  const initial = git(install, 'rev-parse', '--short=7', 'HEAD');
-  assert.equal(await checkForUpdate(install), null);
-  git(install, 'switch', '-c', 'local');
-  commit(install, 'ahead of main');
-  assert.equal(await checkForUpdate(install), null);
-  git(install, 'switch', 'main');
-  commit(remote, 'remote advance');
-  const latest = git(remote, 'rev-parse', '--short=7', 'HEAD');
-  assert.equal(await checkForUpdate(install), `Hydra main is at ${latest}. Installed: ${initial}.`);
-  assert.equal(git(install, 'rev-parse', '--short=7', 'HEAD'), initial);
+test('startup activates a newer stable release and falls back after an interrupted update', async () => {
+  const bundled = mkTmp();
+  const cache = path.join(bundled, 'releases');
+  fs.writeFileSync(path.join(bundled, 'package.json'), JSON.stringify({ version: '0.1.9' }));
+  const latest = async () => ({ version: '0.1.10' });
+  const prepare = async ({ version }, root) => {
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ version }));
+    fs.mkdirSync(path.join(root, 'bin'));
+    fs.writeFileSync(path.join(root, 'bin', 'cli.js'), '');
+    fs.mkdirSync(path.join(root, 'node_modules'));
+  };
+  const installed = await selectRelease({ bundled, cache, latest, prepare });
+  assert.equal(installed.version, '0.1.10');
+  assert.equal(installed.root, path.join(cache, '0.1.10'));
+  assert.match(installed.message, /Updated to the latest/);
+  assert.equal((await selectRelease({ bundled, cache, check: false })).root, installed.root);
+  assert.match((await selectRelease({ bundled, cache, latest })).message, /Latest stable release/);
+
+  const failed = await selectRelease({
+    bundled, cache,
+    latest: async () => ({ version: '0.2.0' }),
+    prepare: async (release, root) => {
+      await prepare(release, root);
+      throw new Error('install interrupted');
+    },
+  });
+  assert.equal(failed.root, installed.root);
+  assert.equal(failed.failed, true);
+  assert.deepEqual(fs.readdirSync(cache), ['0.1.10']);
+  const offline = await selectRelease({
+    bundled, cache, latest: async () => { throw new Error('offline'); },
+  });
+  assert.equal(offline.root, installed.root);
+  assert.match(offline.message, /GitHub release check unavailable/);
+  assert.equal((await selectRelease({ bundled, cache, enabled: false })).root, bundled);
 });
