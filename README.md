@@ -82,6 +82,7 @@ If you type only `/` and press Enter, Hydra runs the last command you used. If t
 | `/new` or `/clear` | Start a new empty chat. |
 | `/stop` | Stop the running agent. Unsent messages go back to the prompt box. |
 | `/status` | Show active target, context use, token cache hit rate and account loads. |
+| `/cost` | Show the tokens and money spent in this chat, today and in the last 7 days, per agent. Hydra writes one line per turn to `~/.hydra/ledger.jsonl`. Claude reports its own cost at API list prices. For Codex and agy, add prices in US$ per million tokens to `~/.hydra/prices.json`, for example `{"gpt-6-luna": {"input": 1.25, "cached": 0.125, "output": 10}}`. "Saved" is an estimate: the tokens that a session that never restarted would have read again. |
 | `/usage` or `/limits` | Show usage bars and reset times for every agent and account. Antigravity has no usage API, so Hydra reads its logs: an account shows as full from a limit hit until the reset. A ⚠ marks a window that will fill before it resets at the current rate. |
 | `/diff` or `/git` | Show `git status` and `git diff --stat` inline without spending tokens. |
 | `/note [refresh]` | Show or rebuild the rolling handover note. |
