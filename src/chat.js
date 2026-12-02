@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { AGENTS, accountEnv, getHydraHome, loadConfig, listAccounts } from './profiles.js';
 import { accountRoots, parseCodexSession } from './adapters.js';
 import { claudeLaunchSettings } from './launch.js';
+import { record } from './ledger.js';
 import { recordClaudeUsage, readUsage, loadOf, pickAccount } from './usage.js';
 
 // Hydra's own chat: each message runs the agent headless (no screen of its own) and streams events back.
@@ -316,6 +317,9 @@ function askHaiku(system, prompt, { cfg, account, cwd }) {
     child.on('close', () => {
       try {
         const j = JSON.parse(out);
+        const u = j.usage || {};
+        // Hydra's own calls (notes, names) cost money too, so /cost and the bench count them.
+        record({ chat: 'hydra', agent: 'claude', account, model: 'haiku', input: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0), cached: u.cache_read_input_tokens || 0, output: u.output_tokens || 0, usd: j.total_cost_usd ?? null });
         if (!j.is_error && j.result?.trim()) return resolve(j.result.trim());
       } catch {}
       resolve(null);

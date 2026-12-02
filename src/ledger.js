@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getHydraHome } from './profiles.js';
 
-const file = (hydraHome) => path.join(hydraHome, 'ledger.jsonl');
+const file = (hydraHome) => process.env.HYDRA_LEDGER || path.join(hydraHome, 'ledger.jsonl'); // HYDRA_LEDGER: the bench keeps each run apart
 
 // Claude reports the dollar cost itself. Codex and agy do not, so their dollars come from ~/.hydra/prices.json:
 // { "gpt-6-luna": { "input": 1.25, "cached": 0.125, "output": 10 } } in US$ per million tokens. Without a price, only tokens show.
