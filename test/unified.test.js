@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import React from 'react';
 import { render } from 'ink-testing-library';
 
@@ -11,7 +12,8 @@ import { loadOf, pickAccount, codexUsageFrom, agyUsageFrom } from '../src/usage.
 import { buildLaunch, resolveSwitch, supervise, requestSwitch } from '../src/launch.js';
 import { loadConfig } from '../src/profiles.js';
 import { routeHint, promptNudge, statusline } from '../src/hooks.js';
-import { Home, parseMouse, chipColumns, isNewlineKey } from '../src/ui.js';
+import { Home, parseMouse, chipColumns, isNewlineKey, terminalTitleSequence } from '../src/ui.js';
+import { checkForUpdate } from '../src/update.js';
 
 const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-test-'));
 process.env.HYDRA_HOME = mkTmp();
@@ -865,7 +867,7 @@ test('a prompt starting with / is a command: arrows choose, Enter runs, bare / r
   await tick();
   ui.stdin.write('\x1b[A'); // wraps to the bottom
   await tick();
-  assert.match(ui.lastFrame(), /› \/quit/);
+  assert.match(ui.lastFrame(), /› \/exit/);
   ui.stdin.write('\x7f');
   await tick();
   await type('/too');
@@ -893,7 +895,7 @@ test('handed-over sessions are titled by their objective, not the handover boile
   assert.equal(chatTitle('plain   question\nsecond line'), 'plain question second line');
 });
 
-test('an open chat shows its name in the header', async () => {
+test('chat names update the terminal title and a fresh chat resets it', async () => {
   const { EventEmitter } = await import('node:events');
   const hydraHome = mkTmp();
   const cfg = loadConfig(hydraHome);
@@ -902,13 +904,47 @@ test('an open chat shows its name in the header', async () => {
     setTimeout(() => turn.emit('event', { done: true }), 10);
     return turn;
   };
-  const ui = render(React.createElement(Home, { cfg, cwd: hydraHome, sessions: [], run, noteWriter: async () => null }));
+  const titles = [];
+  const ui = render(React.createElement(Home, {
+    cfg, cwd: hydraHome, chatDir: path.join(hydraHome, 'chats'), sessions: [], run,
+    noteWriter: async () => null,
+    nameWriter: async () => 'Login Bug Fix',
+    checkUpdate: async () => 'Hydra main is at f2bfd11.',
+    setTerminalTitle: (title) => titles.push(title),
+  }));
   const tick = () => new Promise((r) => setTimeout(r, 60));
   await tick();
+  assert.match(ui.lastFrame(), /Hydra main is at f2bfd11/);
   for (const ch of 'fix the login bug') { ui.stdin.write(ch); await tick(); }
   ui.stdin.write('\r');
   await tick();
   await tick();
-  assert.match(ui.lastFrame().split('\n').slice(0, 3).join('\n'), /fix the login bug  ·  hydra-test-/);
+  assert.match(ui.lastFrame().split('\n').slice(0, 3).join('\n'), /Login Bug Fix  ·  hydra-test-/);
+  assert.deepEqual(titles, ['Hydra', 'fix the login bug', 'Login Bug Fix']);
+  for (const ch of '/new') { ui.stdin.write(ch); await tick(); }
+  ui.stdin.write('\r');
+  await tick();
+  assert.equal(titles.at(-1), 'Hydra');
+  assert.equal(terminalTitleSequence('A\x1b\x07\x9cB'), '\x1b]0;AB\x07');
   ui.unmount();
+});
+
+test('startup checks the remote main commit without changing the checkout', async () => {
+  const remote = mkTmp();
+  const install = mkTmp();
+  const git = (dir, ...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const commit = (dir, message) => git(dir, '-c', 'user.name=Hydra Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', message);
+  git(remote, 'init', '-b', 'main');
+  commit(remote, 'initial');
+  git(install, 'clone', remote, '.');
+  const initial = git(install, 'rev-parse', '--short=7', 'HEAD');
+  assert.equal(await checkForUpdate(install), null);
+  git(install, 'switch', '-c', 'local');
+  commit(install, 'ahead of main');
+  assert.equal(await checkForUpdate(install), null);
+  git(install, 'switch', 'main');
+  commit(remote, 'remote advance');
+  const latest = git(remote, 'rev-parse', '--short=7', 'HEAD');
+  assert.equal(await checkForUpdate(install), `Hydra main is at ${latest}. Installed: ${initial}.`);
+  assert.equal(git(install, 'rev-parse', '--short=7', 'HEAD'), initial);
 });

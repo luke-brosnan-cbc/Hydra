@@ -591,7 +591,7 @@ export const SLASH_COMMANDS = [
   { cmd: '/mouse', args: '[on|off]', desc: 'Toggle mouse capture vs raw terminal selection (Alt+M)' },
   { cmd: '/doctor', args: '', desc: 'Check installed CLIs, hooks, skills, and profiles' },
   { cmd: '/help', args: '', desc: 'List all slash commands and keyboard shortcuts' },
-  { cmd: '/quit', args: '', desc: 'Exit Hydra' },
+  { cmd: '/exit', args: '', desc: 'Exit Hydra' },
 ];
 
 const ALIASES = new Map([
@@ -601,7 +601,7 @@ const ALIASES = new Map([
   ['tokens', '/status'],
   ['cost', '/status'],
   ['git', '/diff'],
-  ['exit', '/quit'],
+  ['quit', '/exit'],
   ['?', '/help'],
 ]);
 

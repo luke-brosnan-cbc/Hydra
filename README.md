@@ -31,6 +31,8 @@ hydra doctor        # check installed CLIs, hooks, skills and accounts
 
 Run `hydra` in a project folder.
 
+- On startup, Hydra checks its install checkout against `origin/main` in the background. The home screen shows both commit IDs when they differ and the checkout does not already contain the remote commit. Update your Hydra checkout with `git pull --ff-only`. Run `hydra --version` to see the installed package version.
+- Hydra sends the active chat name to the terminal. In VS Code, set `"terminal.integrated.tabs.title": "${sequence}"` to show it in the terminal sidebar. An empty chat uses `Hydra` as its terminal title. Use `/new` when starting a separate task.
 - The top right shows four pickers: `agent`, `account`, `model` and `effort`. `main` is your normal login, and `auto` picks the account with the most usage left. `default` means the agent's own default.
 - Click a picker to open it. Click it again, or click outside, to close it. You can also press Tab, use the arrow keys or mouse wheel, type to filter long model lists, and press Enter. Ctrl+R resets the pickers to automatic.
 - Hydra reads live model lists from Codex (`~/.codex/models_cache.json`), Claude settings, and `agy models`. Run `/models` or `hydra models --refresh` to refresh them at any time.
@@ -90,7 +92,7 @@ If you type only `/` and press Enter, Hydra runs the last command you used. If t
 | `/mouse [on\|off]` | Toggle mouse capture vs raw terminal selection (also Alt+M). |
 | `/doctor` | Check installed CLIs, hooks, skills and accounts. |
 | `/help` | List all commands and keyboard shortcuts. |
-| `/quit` | Quit Hydra. |
+| `/exit` | Exit Hydra. `/quit` also works. |
 
 ## Direct agent mode
 
