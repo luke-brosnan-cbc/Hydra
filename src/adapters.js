@@ -65,9 +65,25 @@ function safeJsonLines(filePath) {
   return rows;
 }
 
+const oneLine = (s) => s.replace(/<pasted_content[^>]*>[\s\S]*?(<\/pasted_content[^>]*>|$)/g, '[paste] ').replace(/\s+/g, ' ').trim();
+
+// Title from the first user message. A handed-over session starts with boilerplate,
+// so its title is "↪ " plus the handover's objective, or the first real user message in it.
+export function chatTitle(text) {
+  if (!text) return '';
+  if (/^The following is the Codex agent history whose request action you are assessing/.test(text)) return 'Codex approval check';
+  if (/^(This conversation started with another agent or session|Continue the task in HANDOFF\.md)/.test(text)) {
+    const objective = /## Objective\s*\n+([^\n]+)/.exec(text)?.[1];
+    const firstUser = /<messages>\s*\n?User: ([^\n]+)/.exec(text)?.[1];
+    const newMessage = /The user's new message:\s*\n+([^\n]+)/.exec(text)?.[1];
+    const pick = objective || firstUser || newMessage;
+    return pick ? `↪ ${oneLine(pick)}`.slice(0, 80) : '↪ continued session';
+  }
+  return oneLine(text).slice(0, 80);
+}
+
 function titleOf(messages, id) {
-  const text = messages.find((m) => m.role === 'user')?.text.replace(/<pasted_content[^>]*>[\s\S]*?(<\/pasted_content[^>]*>|$)/g, '[paste] ');
-  return text?.replace(/\s+/g, ' ').trim().slice(0, 80) || id;
+  return chatTitle(messages.find((m) => m.role === 'user')?.text) || id;
 }
 
 function extractText(content) {

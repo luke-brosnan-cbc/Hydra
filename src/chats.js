@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { getHydraHome } from './profiles.js';
+import { chatTitle } from './adapters.js';
 
 // Hydra chats as JSON files, one per chat. When the folder is a git clone, Hydra pulls it at start and pushes
 // it after each turn, so a chat left on one machine can continue on another.
@@ -45,7 +46,9 @@ export function listChats({ dir = chatsDir(), limit = 4 } = {}) {
   const chats = [];
   for (const f of fs.readdirSync(dir).filter((n) => n.endsWith('.json'))) {
     try {
-      chats.push(JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')));
+      const chat = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      if (/^This conversation started/.test(chat.title)) chat.title = chatTitle(chat.entries?.find((e) => e.kind === 'user')?.text) || chat.title; // saved before titles skipped handover text
+      chats.push(chat);
     } catch {} // a half-written or conflicted file: skip it
   }
   return chats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, limit);
