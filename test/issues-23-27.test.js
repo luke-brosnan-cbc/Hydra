@@ -87,3 +87,41 @@ test('#24 the next message avoids an account that will fill within 30 minutes', 
   const t = { agent: 'claude', account: 'default', model: 'opus', effort: 'medium' };
   assert.equal(nextTarget(t, { cfg, usageOf: (_, a) => use[a], last: { agent: 'claude', account: 'default' } }).account, 'work');
 });
+
+test('a plain click leaves no highlight, Ctrl+Z undoes a paste, Ctrl+C asks before it quits', async () => {
+  const cfg = loadConfig(mkTmp());
+  let done = false;
+  const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], noteWriter: async () => null, nameWriter: null, onDone: () => { done = true; } }));
+  await tick();
+  for (const ch of 'fix it') ui.stdin.write(ch);
+  await tick();
+  // A click in the prompt box (row 6): press, motion on the same cell and one cell over, release.
+  ui.stdin.write('\x1b[<0;10;6M\x1b[<32;10;6M\x1b[<32;11;6M\x1b[<0;11;6m');
+  await tick();
+  assert.doesNotMatch(ui.lastFrame(), /Copied/, 'a click with a one-cell wobble highlights and copies nothing');
+
+  ui.stdin.write(' plus a big accidental paste');
+  await tick();
+  assert.match(ui.lastFrame(), /accidental paste/);
+  ui.stdin.write('\x1a'); // Ctrl+Z
+  await tick();
+  assert.doesNotMatch(ui.lastFrame(), /accidental paste/);
+  assert.match(ui.lastFrame(), /fix it/);
+  ui.stdin.write('\x1a');
+  await tick();
+  assert.doesNotMatch(ui.lastFrame(), /fix it/, 'typing without a pause is one undo step');
+
+  ui.stdin.write('\x03');
+  await tick();
+  assert.match(ui.lastFrame(), /Press Ctrl\+C again to quit/);
+  assert.equal(done, false);
+  ui.stdin.write('x'); // any other key cancels
+  await tick();
+  assert.doesNotMatch(ui.lastFrame(), /Press Ctrl\+C again/);
+  ui.stdin.write('\x03');
+  await tick();
+  ui.stdin.write('\x03');
+  await tick();
+  assert.equal(done, true);
+  ui.unmount();
+});
