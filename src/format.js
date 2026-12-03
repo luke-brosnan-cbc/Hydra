@@ -574,6 +574,7 @@ export function extractCopyText(entries, prompt, mode = '') {
 export const SLASH_COMMANDS = [
   { cmd: '/effort', args: '[low|medium|high|xhigh|max|ultra|default]', desc: 'Set reasoning effort or open effort picker' },
   { cmd: '/model', args: '[name|default]', desc: 'Set model (or open model picker)' },
+  { cmd: '/default', args: '[reset]', desc: 'Save the current agent, model and effort as defaults' },
   { cmd: '/models', args: '', desc: 'Refresh live model list from installed CLIs' },
   { cmd: '/agent', args: '[claude|codex|agy]', desc: 'Switch active agent or open picker' },
   { cmd: '/account', args: '[auto|main|<name>]', desc: 'Switch account or open picker' },
@@ -620,9 +621,17 @@ export function parseSlashCommand(prompt) {
 
 // Most likely first: exact name or alias, then name prefix, then alias prefix.
 // Ties go to the most recently used command (`recent` is newest first).
-export function matchSlashSuggestions(prompt, recent = []) {
+// After "/model " and the like, `argsFor(cmd)` gives [{ value, desc }] and each match becomes a full command line.
+export function matchSlashSuggestions(prompt, recent = [], argsFor = () => null) {
   const t = (prompt || '').trimStart();
   if (!t || t.includes('\n')) return [];
+  const withArg = /^\/([a-z]+)\s+(\S*)$/i.exec(t);
+  if (withArg) {
+    const cmd = ALIASES.get(withArg[1].toLowerCase()) || `/${withArg[1].toLowerCase()}`;
+    const q = withArg[2].toLowerCase();
+    const rank = (o) => (o.value.toLowerCase().startsWith(q) ? 0 : `${o.value} ${o.desc || ''}`.toLowerCase().includes(q) ? 1 : -1);
+    return (argsFor(cmd) || []).filter((o) => rank(o) >= 0).sort((a, b) => rank(a) - rank(b)).map((o) => ({ cmd: `${cmd} ${o.value}`, args: '', desc: o.desc || '' }));
+  }
   const m = /^([/\\])([a-z?]*)$/i.exec(t);
   if (!m) return [];
   const q = m[2].toLowerCase();

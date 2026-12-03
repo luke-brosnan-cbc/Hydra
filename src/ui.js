@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useStdout, useStdin } from 'ink';
-import { AGENTS, getHydraHome, loadConfig, listAccounts, findBoundProfile, modelLabel, refreshLiveModels } from './profiles.js';
+import { AGENTS, getHydraHome, loadConfig, listAccounts, findBoundProfile, modelLabel, refreshLiveModels, saveDefaults } from './profiles.js';
 import { runTurn, handoffPrompt, transcriptText, updateNote, nameChat, contextWindow, takeSignal, signalPath, nextTarget, moveSession, isLimitError, gitState, doctorReport } from './chat.js';
 import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
@@ -50,6 +50,7 @@ const LOGO = [
 const GRADIENT = ['#2dd4bf', '#22d3ee', '#38bdf8', '#818cf8', '#a78bfa', '#818cf8', '#38bdf8', '#22d3ee'];
 const CHIPS = ['agent', 'account', 'model', 'effort'];
 const NOTE_FROM = 12000;
+const NOTE_EVERY = 6000; // new characters between note updates, so a chat of short replies does not call the note writer every turn
 const MENU_MAX = 10;
 const MAX_PROMPT_ROWS = 7;
 const STEER_NOTE = '(The user sent this while you were working. You were paused after your last tool call so you could read it. Take it into account and carry on with the task.)';
@@ -63,8 +64,8 @@ export function parseMouse(input) {
 export const CHIP_HELP = {
   agent: 'agent: who answers (claude, codex or agy)',
   account: 'account: which login. auto = most usage left',
-  model: "model: type to filter · default = agent's own default",
-  effort: 'effort: higher = deeper reasoning, more tokens',
+  model: 'model: type to filter · ● in use · /default saves',
+  effort: 'effort: higher = deeper, more tokens · ● in use',
 };
 const show = (field, value) => (field === 'account' && value === 'default' ? 'main' : value ?? 'default');
 export const chipLabel = (field, value, open = false) => `${field}: ${show(field, value)} ${open ? '▴' : '▾'}`;
@@ -206,7 +207,7 @@ export function chatLines(entries, width, { verboseTools = false } = {}) {
       if (out.length) out.push({ text: '', runs: [{ text: '' }] });
       wrapPlain(e.text, { bold: true, color: '#f8fafc', bg: '#334155' }, '❯ ', '  ');
     } else if (e.kind === 'turn') {
-      wrapPlain(`── ${e.text}`, { color: AGENT_COLOR[e.agent], dim: true });
+      wrapPlain(`── ${e.text}${e.model ? ` · ✓ ${e.model}` : ''}`, { color: AGENT_COLOR[e.agent], dim: true }); // e.model: the model the agent says it runs
     } else if (e.kind === 'text') {
       const isStep = step.has(i);
       if (!isStep && prev?.kind === 'tool') out.push({ text: '', runs: [{ text: '' }] });
@@ -488,13 +489,28 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
       : field === 'model' ? [null, ...cfg.agents[target.agent].models]
       : [null, ...cfg.agents[target.agent].efforts];
 
+  // The grey text beside each picker option: what it is and which option is the default.
+  const optionHint = (field, o) => {
+    const def = cfg.agents[target.agent];
+    if (field === 'agent') return `${o === cfg.defaults.agent ? 'default · ' : ''}${cfg.agents[o].model || 'own default'} · ${cfg.agents[o].effort || 'own default'}`;
+    if (field === 'account') return `${o === cfg.defaults.account ? 'default · ' : ''}${o === 'auto' ? 'most usage left' : o === 'default' ? 'normal login' : ''}`;
+    if (field === 'model') return o == null ? `Hydra default: ${def.model || 'agent picks'}` : `${o === def.model ? 'default · ' : ''}${modelLabel(target.agent, o, cfg)}`;
+    return o == null ? `Hydra default: ${def.effort || 'agent picks'}` : o === def.effort ? 'default' : '';
+  };
+
+  // Choices shown in the / list after "/agent ", "/account ", "/model " or "/effort ".
+  const argChoices = (cmd) => {
+    const field = { '/agent': 'agent', '/account': 'account', '/model': 'model', '/effort': 'effort' }[cmd];
+    return field ? rawOptions(field).map((o) => ({ value: String(show(field, o)), desc: optionHint(field, o) })) : null;
+  };
+
   const filteredOptions = (field) => {
     const base = rawOptions(field);
     const q = menuFilter.trim().toLowerCase();
     if (!q) return base;
     const hits = base.filter((o) => {
       const name = String(show(field, o)).toLowerCase();
-      const desc = field === 'model' ? modelLabel(target.agent, o, cfg).toLowerCase() : '';
+      const desc = optionHint(field, o).toLowerCase();
       return name.includes(q) || desc.includes(q);
     });
     if (field === 'model' && menuFilter.trim() && !hits.includes(menuFilter.trim())) hits.push(menuFilter.trim());
@@ -570,7 +586,8 @@ ${note}` : ran.length ? `${text}
 
 (The previous agent was cut off on a usage limit while doing this. It had already run: ${ran.map((e) => `${e.tool} ${e.detail || ''}`.trim()).join('; ')}. Check git diff and the files before you redo any of it.)` : text;
     if (!retry) c.entries.push({ kind: 'user', text });
-    c.entries.push({ kind: 'turn', agent: t.agent, text: [t.agent, t.account === 'default' ? 'main' : t.account, t.model, t.effort].filter(Boolean).join(' · ') });
+    const turnEntry = { kind: 'turn', agent: t.agent, text: [t.agent, t.account === 'default' ? 'main' : t.account, t.model || 'agent default', t.effort || 'default effort'].join(' · ') };
+    c.entries.push(turnEntry);
     if (!same) c.session = null;
     c.fresh = false;
     c.running = t;
@@ -590,6 +607,7 @@ ${note}` : ran.length ? `${text}
       if ((e.error && isLimitError(e.error)) || e.usage?.status === 'rejected') limited = true;
       const lastEntry = c.entries[c.entries.length - 1];
       if (e.session) c.session = e.session;
+      if (e.model) turnEntry.model = e.model;
       if (e.status) c.status = e.status;
       if (e.text) {
         c.status = 'Writing reply…';
@@ -684,6 +702,7 @@ ${note}` : ran.length ? `${text}
     const upTo = c.entries.length;
     if (c.noting || (!force && !c.entries.slice(c.noteUpTo).some((e) => e.kind === 'text'))) return Promise.resolve(c.note);
     if (!force && !c.note && transcriptText(c.entries).length < NOTE_FROM) return Promise.resolve(null);
+    if (!force && c.note && transcriptText(c.entries.slice(c.noteUpTo)).length < NOTE_EVERY) return Promise.resolve(c.note); // the handoff sends unsummarised messages as they are
     c.noting = true;
     return noteWriter({ note: c.note, entries: c.entries.slice(c.noteUpTo, upTo), cfg }).then((note) => {
       c.noting = false;
@@ -759,6 +778,15 @@ ${note}` : ran.length ? `${text}
       const fuzzy = exact || cfg.agents[target.agent].models.find((m) => m.toLowerCase().includes(arg.toLowerCase())) || arg;
       choose('model', fuzzy);
       return flash(`Model set to ${fuzzy}`);
+    }
+    if (cmd === '/default') {
+      const a = target.agent;
+      const reset = arg.toLowerCase() === 'reset';
+      saveDefaults(reset ? { agents: { [a]: { model: null, effort: null } } } : { agent: a, agents: { [a]: { model: target.model, effort: target.effort } } });
+      const next = loadConfig();
+      setCfg(next);
+      if (reset) setOverride((o) => ({ ...o, model: undefined, effort: undefined }));
+      return flash(reset ? `${a} defaults reset to ${next.agents[a].model} · ${next.agents[a].effort}` : `Defaults saved: ${a} · ${target.model || 'agent default'} · ${target.effort || 'default effort'}`);
     }
     if (cmd === '/models') {
       flash('Refreshing live models…');
@@ -895,7 +923,7 @@ ${note}` : ran.length ? `${text}
 
   // Esc hides the suggestion list until the prompt text changes.
   const suggestOn = focus === 'prompt' && prompt !== dismissed;
-  const slashSuggestions = suggestOn ? matchSlashSuggestions(prompt, recentCmds) : [];
+  const slashSuggestions = suggestOn ? matchSlashSuggestions(prompt, recentCmds, argChoices) : [];
   const slashSel = slashPick.prompt === prompt ? Math.min(slashPick.i, slashSuggestions.length - 1) : 0;
   useEffect(() => setSlashPick({ prompt: null, i: 0 }), [prompt]); // a new prompt starts at the most likely command
   const fileSuggestions = suggestOn && !slashSuggestions.length ? completeAtFile(prompt, cursor, cwd) : [];
@@ -1287,10 +1315,10 @@ ${note}` : ran.length ? `${text}
       const selected = idx === menuIdx;
       const active = o === curFieldVal;
       const name = show(menuField, o);
-      const hint = menuField === 'model' ? modelLabel(target.agent, o, cfg) : '';
+      const hint = optionHint(menuField, o);
       return h(Box, { key: String(o ?? 'default'), justifyContent: 'space-between' },
         h(Text, { inverse: selected, bold: active }, ` ${active ? '● ' : '  '}${name} `),
-        hint ? h(Text, { dimColor: true, wrap: 'truncate' }, ` ${hint.slice(0, 24)}`) : null);
+        hint ? h(Text, { dimColor: true, wrap: 'truncate' }, ` ${hint.slice(0, 32)}`) : null);
     }),
     menuScroll + MENU_MAX < optsForChip.length ? h(Text, { dimColor: true }, `  ↓ ${optsForChip.length - menuScroll - MENU_MAX} more (wheel / ↓)`) : null);
 

@@ -35,7 +35,7 @@ test('routes pick agent, model and effort; overrides and bindings win', () => {
   assert.deepEqual([t.agent, t.model, t.effort, t.route], ['claude', 'sonnet', 'low', 'writing']);
   assert.equal(resolveTarget({ prompt: 'fix the failing test', cfg, pick, override: { model: 'haiku' }, cwd: hydraHome }).model, 'haiku');
   // A route for claude does not leak its model into a codex launch.
-  assert.equal(resolveTarget({ prompt: 'write an email', cfg, pick, override: { agent: 'codex' }, cwd: hydraHome }).model, null);
+  assert.equal(resolveTarget({ prompt: 'write an email', cfg, pick, override: { agent: 'codex' }, cwd: hydraHome }).model, 'gpt-6.2-sol');
   cfg.projects[process.platform === 'win32' ? hydraHome.toLowerCase() : hydraHome] = { claude: 'work' };
   assert.equal(resolveTarget({ cfg, pick, cwd: path.join(hydraHome, 'sub') }).account, 'work');
   fs.rmSync(hydraHome, { recursive: true, force: true });
@@ -53,7 +53,7 @@ test('balancer skips full accounts and treats expired windows as empty', () => {
   const next = resolveSwitch({ account: 'next' }, current, { cfg, usageOf });
   assert.deepEqual([next.account, next.model], ['a', 'opus']);
   // Switching agent drops the old agent's model.
-  assert.equal(resolveSwitch({ agent: 'codex', account: 'default' }, current, { cfg }).model, null);
+  assert.equal(resolveSwitch({ agent: 'codex', account: 'default' }, current, { cfg }).model, 'gpt-6.2-sol');
   fs.rmSync(hydraHome, { recursive: true, force: true });
 });
 
@@ -504,7 +504,7 @@ test('dropdowns toggle closed on re-click, close on outside click, filter models
   await tick();
   // Find column of `agent: claude` chip on row 1 and click to open, then re-click to close.
   const cols = ui.stdout.columns || 100;
-  const labels = ['agent: claude ▾', 'account: main ▾', 'model: default ▾', 'effort: default ▾'];
+  const labels = ['agent: claude ▾', 'account: main ▾', 'model: opus ▾', 'effort: medium ▾'];
   const [[ax]] = chipColumns(labels, cols);
   ui.stdin.write(`\x1b[<0;${ax + 1};1M\x1b[<0;${ax + 1};1m`); // click agent chip -> open
   await tick();
@@ -846,7 +846,7 @@ test('a prompt starting with / is a command: arrows choose, Enter runs, bare / r
   assert.equal(matchSlashSuggestions('/', ['/usage', '/diff'])[1].cmd, '/diff');
   assert.equal(matchSlashSuggestions('/lim')[0].cmd, '/usage');
   assert.equal(matchSlashSuggestions('/n', ['/note'])[0].cmd, '/note');
-  assert.equal(matchSlashSuggestions('/', []).length, 20);
+  assert.equal(matchSlashSuggestions('/', []).length, 21);
 
   const hydraHome = mkTmp();
   const cfg = loadConfig(hydraHome);

@@ -120,15 +120,15 @@ export function forecast(usage, nowSec = Date.now() / 1000) {
   return soonest;
 }
 
+// Load for balancing: an account due to hit a limit within 30 minutes counts as full, so new work goes elsewhere first.
+export function effectiveLoad(u, ceiling = 90, now = Date.now() / 1000) {
+  const soon = forecast(u, now);
+  return soon && soon.fullAt - now < 1800 ? Math.max(loadOf(u, now), ceiling) : loadOf(u, now);
+}
+
 export function pickAccount(agent, { cfg = loadConfig(), ceiling = 90, usageOf = (a) => readUsage(agent, a, { cfg }) } = {}) {
-  const now = Date.now() / 1000;
   const ranked = listAccounts(agent, cfg)
-    .map((account) => {
-      const u = usageOf(account);
-      // An account due to hit a limit within 30 minutes counts as full, so new work goes elsewhere first.
-      const soon = forecast(u, now);
-      return { account, load: soon && soon.fullAt - now < 1800 ? Math.max(loadOf(u, now), ceiling) : loadOf(u, now) };
-    })
+    .map((account) => ({ account, load: effectiveLoad(usageOf(account), ceiling) }))
     .sort((a, b) => a.load - b.load);
   return (ranked.find((r) => r.load < ceiling) || ranked[0]).account;
 }

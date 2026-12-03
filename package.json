@@ -1,6 +1,6 @@
 {
   "name": "hydra",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "One front end for Claude Code, Codex and Antigravity across accounts: model routing, usage balancing and automatic handoffs.",
   "type": "module",
   "bin": {
