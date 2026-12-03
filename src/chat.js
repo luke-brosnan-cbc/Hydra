@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { AGENTS, accountEnv, getHydraHome, loadConfig, listAccounts } from './profiles.js';
 import { accountRoots, parseCodexSession } from './adapters.js';
 import { claudeLaunchSettings } from './launch.js';
-import { recordClaudeUsage, readUsage, loadOf, pickAccount } from './usage.js';
+import { recordClaudeUsage, readUsage, effectiveLoad, pickAccount } from './usage.js';
 
 // Hydra's own chat: each message runs the agent headless (no screen of its own) and streams events back.
 // Tool approvals cannot be asked in this mode, so each agent runs in its automatic mode.
@@ -96,7 +96,7 @@ function toolDetail(input = {}) {
 // `state` carries what a parser must remember between lines (agy reports a step more than once).
 export function parseEvent(agent, o, state = {}) {
   if (agent === 'claude') {
-    if (o.type === 'system' && o.subtype === 'init') return [{ session: o.session_id }];
+    if (o.type === 'system' && o.subtype === 'init') return [{ session: o.session_id, ...(o.model && { model: o.model }) }];
     if (o.type === 'stream_event') {
       const ev = o.event;
       if (ev?.delta?.type === 'text_delta') return [{ text: ev.delta.text }];
@@ -152,7 +152,7 @@ export function parseEvent(agent, o, state = {}) {
     return [];
   }
   if (agent === 'agy') {
-    if (o.event === 'init') return [{ session: o.conversation_id }];
+    if (o.event === 'init') return [{ session: o.conversation_id, ...(o.model && { model: o.model }) }];
     const s = o.step_update;
     if (s) {
       if (s.step_type === 'agent_response') {
@@ -279,15 +279,47 @@ export function extractiveNote(entries, prevNote = '') {
 }
 
 // The rolling handover note. After each reply, a cheap model folds the new messages into the note, so a
-// switch never waits and never sends the whole chat. Falls back to Codex or extractive summary if Claude fails.
+// switch never waits and never sends the whole chat. Falls back to Codex, then to an extractive summary.
 const NOTE_SYSTEM = `You keep a running handover note for a conversation between a user and an AI agent. A different agent with no other context will use it to take over at any moment.
 Output only the updated note, in Markdown, under 350 words, with these headings: Objective, Decisions, Done, Files, Open problems, Next step.
 Keep exact names, paths, numbers, commands and the user's stated preferences. Remove what is out of date. Do not invent anything.`;
-export function updateNote({ note = '', entries, cfg = loadConfig(), account = pickAccount('claude', { cfg }), cwd = os.tmpdir() }) {
+export function updateNote({ note = '', entries, cfg = loadConfig(), account, cwd = os.tmpdir(), ask = askCheap }) {
   const text = transcriptText(entries).slice(-30000);
   if (!text) return Promise.resolve(null);
   const prompt = `Current note:\n<note>\n${note || '(none yet)'}\n</note>\n\nNew messages:\n<messages>\n${text}\n</messages>`;
-  return askHaiku(NOTE_SYSTEM, prompt, { cfg, account, cwd }).then((r) => r || extractiveNote(entries, note));
+  return ask(NOTE_SYSTEM, prompt, { cfg, account, cwd }).then((r) => r || extractiveNote(entries, note));
+}
+
+// A small tool-less call for notes and names: Haiku on the Claude account with the most room. When every
+// Claude account is near its limit, or Haiku fails, Codex's lightest model does it. Null if both fail.
+export async function askCheap(system, prompt, { cfg = loadConfig(), account, cwd = os.tmpdir(), haiku = askHaiku, lite = askCodexLite, claudeLoad = (a) => effectiveLoad(readUsage('claude', a, { cfg })) } = {}) {
+  const claude = account ?? pickAccount('claude', { cfg });
+  if (claudeLoad(claude) < 90) {
+    const r = await haiku(system, prompt, { cfg, account: claude, cwd });
+    if (r) return r;
+  }
+  return lite(system, prompt, { cfg, cwd });
+}
+
+// One read-only `codex exec` on the lightest model, on the Codex account with the most room. Null on any failure.
+function askCodexLite(system, prompt, { cfg, cwd }) {
+  const out = path.join(os.tmpdir(), `hydra-lite-${process.pid}-${Date.now()}.txt`);
+  const args = ['exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-m', 'gpt-6-luna', '-c', 'model_reasoning_effort=low', '-o', out];
+  const win = process.platform === 'win32'; // codex is a .cmd shim on Windows, so it needs a shell
+  return new Promise((resolve) => {
+    const child = spawn('codex', win ? args.map(quoteCmd) : args, { cwd, env: { ...process.env, ...accountEnv('codex', pickAccount('codex', { cfg }), cfg) }, stdio: ['pipe', 'ignore', 'ignore'], shell: win, windowsHide: true, timeout: 90_000 });
+    child.on('error', () => resolve(null));
+    child.on('close', () => {
+      let r = null;
+      try {
+        r = fs.readFileSync(out, 'utf8').trim() || null;
+        fs.rmSync(out);
+      } catch {}
+      resolve(r);
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(`${system}\n\n${prompt}`);
+  });
 }
 
 // One tool-less Haiku call on a Claude account. Resolves to the reply text, or null on any failure.
@@ -310,12 +342,12 @@ function askHaiku(system, prompt, { cfg, account, cwd }) {
 
 const NAME_SYSTEM = 'You name chats so a user can find them in a list. Reply with only a title of 3 to 6 words. Name the project or topic and the active task. If recent messages start a different task, name that task. No quotes. No full stop.';
 
-// A short distinctive name for a chat, from its user messages. Null if Haiku is not reachable.
-export async function nameChat(userTexts, { cfg = loadConfig(), account = pickAccount('claude', { cfg }), cwd = os.tmpdir() } = {}) {
+// A short distinctive name for a chat, from its user messages. Null if no cheap model is reachable.
+export async function nameChat(userTexts, { cfg = loadConfig(), account, cwd = os.tmpdir() } = {}) {
   if (!userTexts.length) return null;
   const [first, ...rest] = userTexts;
   const text = [first.slice(0, 3000), ...rest.slice(-4).map((t) => t.slice(0, 400))].join('\n---\n');
-  const name = await askHaiku(NAME_SYSTEM, `User messages:\n<messages>\n${text}\n</messages>`, { cfg, account, cwd });
+  const name = await askCheap(NAME_SYSTEM, `User messages:\n<messages>\n${text}\n</messages>`, { cfg, account, cwd });
   return name ? name.split('\n')[0].replace(/^["'#*\s]+|["'.*\s]+$/g, '').slice(0, 60) || null : null;
 }
 
@@ -438,7 +470,7 @@ export function moveSession(agent, id, from, to, { cfg = loadConfig(), home } = 
 // `full` holds accounts that just failed on a limit: { 'claude/work': epoch ms }.
 export function nextTarget(t, { last = null, auto = true, agentPinned = false, full = {}, cfg = loadConfig(), ceiling = 90, usageOf = (agent, a) => readUsage(agent, a, { cfg }), now = Date.now() } = {}) {
   if (!auto) return t;
-  const load = (agent, a) => (now - (full[`${agent}/${a}`] || 0) < 30 * 60_000 ? 100 : loadOf(usageOf(agent, a)));
+  const load = (agent, a) => (now - (full[`${agent}/${a}`] || 0) < 30 * 60_000 ? 100 : effectiveLoad(usageOf(agent, a), ceiling));
   const best = (agent) => listAccounts(agent, cfg).map((a) => [a, load(agent, a)]).filter(([, l]) => l < ceiling).sort((x, y) => x[1] - y[1])[0]?.[0];
   if (last?.agent === t.agent && load(t.agent, last.account) < ceiling) return { ...t, account: last.account };
   const account = best(t.agent);

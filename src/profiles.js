@@ -55,25 +55,26 @@ export const MODEL_LABELS = {
   },
 };
 
-// `null` model or effort means "the agent's own default". Lists feed the pickers and merge with live CLI caches.
+// Hydra's defaults: each agent's best everyday model at medium effort. Change them with /default.
+// A saved `null` model or effort falls back to these. Lists feed the pickers and merge with live CLI caches.
 const DEFAULT_CONFIG = {
   defaults: { agent: 'claude', account: 'auto' },
   agents: {
     claude: {
-      model: null,
-      effort: null,
+      model: 'opus',
+      effort: 'medium',
       models: ['opus', 'opus[1m]', 'sonnet', 'sonnet[1m]', 'haiku', 'fable', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-4-5'],
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     },
     codex: {
-      model: null,
-      effort: null,
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
       models: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
       efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
     },
     agy: {
-      model: null,
-      effort: null,
+      model: 'gemini-4-neon-medium',
+      effort: 'medium',
       models: [
         'gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-neon-medium', 'gemini-4-neon-low',
         'gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low',
@@ -88,7 +89,7 @@ const DEFAULT_CONFIG = {
   // Match is a case-insensitive regex tested against the prompt; higher priority wins when multiple match.
   routes: [
     { name: 'writing', match: '\\b(email|letter|draft|proofread|rewrite|reply to|blog|post|summari[sz]e)\\b', agent: 'claude', model: 'sonnet', effort: 'low', priority: 1 },
-    { name: 'code', match: '\\b(fix|bug|error|test|refactor|implement|debug|build|architect|optimi[sz]e)\\b', agent: 'claude', model: 'opus', effort: 'high', priority: 2 },
+    { name: 'code', match: '\\b(fix|bug|error|test|refactor|implement|debug|build|architect|optimi[sz]e)\\b', agent: 'claude', model: 'opus', effort: 'medium', priority: 2 },
   ],
   profiles: { claude: {}, codex: {}, agy: {} },
   projects: {},
@@ -172,7 +173,7 @@ export function refreshLiveModels({ hydraHome = getHydraHome() } = {}) {
 }
 
 export function modelLabel(agent, slug, cfg) {
-  if (!slug) return "agent's own default";
+  if (!slug) return 'Hydra default';
   return cfg?.modelLabels?.[agent]?.[slug] || MODEL_LABELS[agent]?.[slug] || '';
 }
 
@@ -191,6 +192,8 @@ export function loadConfig(hydraHome = getHydraHome(), { home = os.homedir(), di
     cfg.agents[a] = {
       ...def,
       ...usr,
+      model: usr.model ?? def.model,
+      effort: usr.effort ?? def.effort,
       models: uniq([...liveModels, ...def.models, ...savedModels]),
       efforts: uniq([...def.efforts, ...liveEfforts, ...(usr.efforts || [])]),
     };
@@ -205,6 +208,17 @@ export function saveConfig(cfg, hydraHome = getHydraHome()) {
   const copy = { ...cfg };
   delete copy.modelLabels;
   fs.writeFileSync(path.join(hydraHome, 'config.json'), JSON.stringify(copy, null, 2) + '\n', 'utf8');
+}
+
+// Saves new defaults into config.json without writing the merged live model lists.
+// `agents` is { claude: { model, effort } }; a null value restores Hydra's built-in default.
+export function saveDefaults({ agent, agents = {} } = {}, hydraHome = getHydraHome()) {
+  const file = path.join(hydraHome, 'config.json');
+  const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  if (agent) saved.defaults = { ...saved.defaults, agent };
+  for (const [a, v] of Object.entries(agents)) saved.agents = { ...saved.agents, [a]: { ...saved.agents?.[a], ...v } };
+  fs.mkdirSync(hydraHome, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(saved, null, 2) + '\n', 'utf8');
 }
 
 function assertAgent(agent) {
