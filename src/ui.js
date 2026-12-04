@@ -387,7 +387,27 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const panelX = 2; // 1-based column of the full-width panel inside paddingX: 1
   const panelW = Math.max(24, columns - 2);
 
-  const [{ text: prompt, pos: cursor }, setInput] = useState({ text: '', pos: 0 });
+  const [{ text: prompt, pos: cursor }, setInputState] = useState({ text: '', pos: 0 });
+  // Ctrl+Z history. A paste or a deletion is one step; typing without a 1 s pause is one step.
+  const undoRef = useRef({ stack: [], at: 0, typing: false });
+  const setInput = (u) => setInputState((prev) => {
+    const next = typeof u === 'function' ? u(prev) : u;
+    if (next.text !== prev.text) {
+      const h = undoRef.current;
+      const typing = next.text.length === prev.text.length + 1;
+      if (!(typing && h.typing && Date.now() - h.at < 1000) && h.stack.at(-1)?.text !== prev.text) h.stack.push(prev);
+      if (h.stack.length > 200) h.stack.shift();
+      Object.assign(h, { typing, at: Date.now() });
+    }
+    return next;
+  });
+  const undo = () => {
+    const prev = undoRef.current.stack.pop();
+    undoRef.current.typing = false;
+    if (prev) setInputState(prev);
+    return Boolean(prev);
+  };
+  const quitArmed = useRef(0); // when Ctrl+C was pressed once with nothing to copy
   const setPrompt = (v) => setInput({ text: v, pos: v.length });
   const [override, setOverride] = useState({});
   const [focus, setFocus] = useState('prompt'); // prompt | chips | menu | sessions
@@ -901,7 +921,7 @@ ${note}` : ran.length ? `${text}
       return addNotice([
         `### Commands & shortcuts`,
         ...SLASH_COMMANDS.map((s) => `- \`${s.cmd}${s.args ? ` ${s.args}` : ''}\` — ${s.desc}`),
-        `- **Keys**: \`Enter\` send · \`Shift+Enter\` / \`Alt+Enter\` newline · \`Tab\` autocomplete / pickers · \`Wheel\` / \`PgUp\`/\`PgDn\` scroll · \`Drag\` or \`Ctrl+Y\` copy · \`Ctrl+T\` expand tools · \`Alt+M\` raw select`,
+        `- **Keys**: \`Enter\` send · \`Shift+Enter\` / \`Alt+Enter\` newline · \`Tab\` autocomplete / pickers · \`Wheel\` / \`PgUp\`/\`PgDn\` scroll · \`Drag\` or \`Ctrl+Y\` copy · \`Ctrl+Z\` undo typing · \`Ctrl+T\` expand tools · \`Alt+M\` raw select · \`Ctrl+C\` twice quits`,
       ].join('\n'));
     }
     return undefined;
@@ -975,6 +995,10 @@ ${note}` : ran.length ? `${text}
   const scrollBy = (delta) => setScroll((v) => Math.max(0, Math.min(maxScroll, Math.min(v, maxScroll) + delta)));
 
   useInput((input, key) => {
+    // Any input other than a second Ctrl+C cancels "press Ctrl+C again to quit".
+    const armedAt = quitArmed.current;
+    quitArmed.current = 0;
+    if (armedAt) setToast('');
     const mouseEvents = parseMouse(input);
     if (mouseEvents.length) {
       // Chat selections use content rows (screen row minus scroll) so a highlight moves with the text when it scrolls.
@@ -1011,8 +1035,9 @@ ${note}` : ran.length ? `${text}
           d.endX = m.x;
           d.screenY = m.y;
           d.endY = toRow(d.area, m.y);
-          d.moved = true;
-          dragTo(d);
+          // Terminals send motion during a plain click, often on the same cell. Only a real move starts a highlight.
+          d.moved ||= d.endY !== d.startY || Math.abs(d.endX - d.startX) >= 2;
+          if (d.moved) dragTo(d);
           continue;
         }
 
@@ -1027,7 +1052,7 @@ ${note}` : ran.length ? `${text}
               setSelection({ ...norm, area: d.area, text: copied });
               flash(`✓ Copied ${copied.length} chars (Ctrl+C copies again · Esc clears)`);
             } else setSelection(null);
-          }
+          } else setSelection(null);
           continue;
         }
 
@@ -1078,7 +1103,13 @@ ${note}` : ran.length ? `${text}
         setSelection(null);
         return flash('✓ Copied selection to clipboard');
       }
-      return finish(null);
+      if (Date.now() - armedAt < 3000) return finish(null);
+      quitArmed.current = Date.now();
+      return flash('Press Ctrl+C again to quit');
+    }
+    if (ev.kind === 'ctrl' && ev.ch === 'z') {
+      if (!undo()) flash('Nothing to undo');
+      return;
     }
     if (ev.kind === 'alt' && ev.ch === 'm') return toggleMouse();
     if (ev.kind === 'ctrl' && ev.ch === 'y') {

@@ -67,6 +67,7 @@ The chat stays inside Hydra. Hydra runs each message through the agent's headles
 - Esc closes an open picker and the slash-command or file suggestion list.
 - Drag the mouse across any text in the chat or prompt box to highlight it and copy it to the clipboard. Hydra copies the text without box borders, and it joins lines that only wrap on screen, so a long path or command in a code block copies as one line. If you turn the wheel during a drag, the highlight stays on the text. Turn the wheel over a long prompt to scroll the prompt box. You can also press Ctrl+Y to copy the last reply, run `/copy code` for the last code block, or press Alt+M to toggle raw terminal selection.
 - In the prompt box, Left, Right, Up and Down move across wrapped and multiline text. Up and Down at the top or bottom recall earlier messages in the chat.
+- Ctrl+Z undoes the last change to the prompt. A paste or a deletion is one step. Typing without a pause of 1 second is one step. Press Ctrl+Z again to go back further.
 - Each reply starts with a line that names the agent, account, model and effort. When Claude reports the model it runs, the line adds it, for example `✓ claude-opus-5-5`.
 - With the same agent and model, Hydra resumes the native session. On Claude or Codex, an account change copies the session file so history and prompt cache carry over.
 - When the agent changes, the new agent gets the handover note, the last 3 exchanges, and the git state.
@@ -76,7 +77,7 @@ The chat stays inside Hydra. Hydra runs each message through the agent's headles
 - When context passes 70% (set `HYDRA_THRESHOLD` to change it), the next message starts a fresh session with the handover note. Run `/compact` to do this at any time.
 - You can type while the agent works. Your message does not wait for the whole reply. When the agent's current tool call finishes, Hydra pauses the agent and resumes the same session with your message added, so the agent takes it into account and carries on. A tool call is never cut off part way. If the agent runs no more tools, your message goes when the reply ends.
 - Run `/stop` to stop a running reply. Messages that were not sent yet go back to the prompt box. Send a message to carry on from where the agent stopped.
-- Esc does not stop the agent. When nothing is running, Esc returns to the home screen. Ctrl+C copies a highlighted selection, or quits when there is no selection.
+- Esc does not stop the agent. When nothing is running, Esc returns to the home screen. Ctrl+C copies a highlighted selection. With no selection, Ctrl+C asks "Press Ctrl+C again to quit". Press it again within 3 seconds to quit. Any other key or click cancels.
 - Tool calls show in the provider's colours: orange shades for Claude, green for Codex and blue for Antigravity.
 
 ## Slash commands
