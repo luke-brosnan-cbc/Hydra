@@ -65,22 +65,107 @@ export function resumeNotes(chat, cwd) {
 }
 
 const isRepo = (dir) => fs.existsSync(path.join(dir, '.git'));
+const lastLine = (s) => (s || '').trim().split('\n').pop() || 'unknown error';
+
+// Self-heal a repo left mid-rebase by an interrupted or conflicting pull.
+function clearStuckRebase(dir) {
+  const gitDir = path.join(dir, '.git');
+  if (fs.existsSync(path.join(gitDir, 'rebase-merge')) || fs.existsSync(path.join(gitDir, 'rebase-apply'))) {
+    git(dir, 'rebase', '--abort');
+  }
+}
+
+function gitAsync(cwd, ...args) {
+  return new Promise((resolve) => {
+    const child = spawn('git', args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (d) => { stdout += d; });
+    child.stderr?.on('data', (d) => { stderr += d; });
+    const timer = setTimeout(() => { try { child.kill(); } catch {} }, 25_000);
+    child.on('error', (err) => { clearTimeout(timer); resolve({ status: 1, stdout, stderr: err.message }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ status: code ?? 1, stdout, stderr }); });
+  });
+}
 
 // Start of Hydra: get chats from other machines. Returns an error message or null.
 export function pullChats(dir = chatsDir()) {
   if (!isRepo(dir)) return null;
+  clearStuckRebase(dir);
   const r = git(dir, 'pull', '--rebase', '--autostash', '-q', 'origin', 'main');
   if (r.status === 0 || /couldn't find remote ref/i.test(r.stderr)) return null; // empty repo: nothing pushed yet
   git(dir, 'rebase', '--abort');
-  return `chat sync: pull failed (${(r.stderr || '').trim().split('\n').pop()}). Run git in ${dir} to fix it.`;
+  return `chat sync: pull failed (${lastLine(r.stderr)}). Run git in ${dir} to fix it.`;
 }
 
-// After a turn: commit and push in the background. On exit: wait=true, so the push finishes before Hydra quits.
-export function pushChats(dir = chatsDir(), { wait = false } = {}) {
+// Non-blocking pull for /resume so chats from other machines appear without restarting Hydra.
+export async function pullChatsAsync(dir = chatsDir()) {
   if (!isRepo(dir)) return null;
-  const script = `git add -A && (git diff --cached --quiet || git commit -qm "chats from ${os.hostname()}") && (git push -q -u origin main || (git pull --rebase -q origin main && git push -q -u origin main))`;
-  if (wait) return spawnSync(script, { cwd: dir, shell: true, windowsHide: true, timeout: 30_000 }).status;
-  spawn(script, { cwd: dir, shell: true, windowsHide: true, stdio: 'ignore' }).on('error', () => {});
+  clearStuckRebase(dir);
+  const r = await gitAsync(dir, 'pull', '--rebase', '--autostash', '-q', 'origin', 'main');
+  if (r.status === 0 || /couldn't find remote ref/i.test(r.stderr)) return null;
+  await gitAsync(dir, 'rebase', '--abort');
+  return `chat sync: pull failed (${lastLine(r.stderr)}). Run git in ${dir} to fix it.`;
+}
+
+const pushQueue = new Map();
+
+// After a turn: commit and push in the background (serialized per repo so concurrent turns/titles never race).
+// On exit: wait=true, so the push finishes before Hydra quits. Returns 0 on success when wait=true.
+export function pushChats(dir = chatsDir(), { wait = false, onError } = {}) {
+  if (!isRepo(dir)) return null;
+  const msg = `chats from ${os.hostname()}`;
+  if (wait) {
+    clearStuckRebase(dir);
+    git(dir, 'add', '-A');
+    if (git(dir, 'diff', '--cached', '--quiet').status !== 0) git(dir, 'commit', '-qm', msg);
+    let r = git(dir, 'push', '-q', '-u', 'origin', 'main');
+    if (r.status !== 0) {
+      const p = git(dir, 'pull', '--rebase', '--autostash', '-q', 'origin', 'main');
+      if (p.status !== 0) {
+        git(dir, 'rebase', '--abort');
+        onError?.(`chat sync: push failed (${lastLine(p.stderr)})`);
+        return p.status || 1;
+      }
+      r = git(dir, 'push', '-q', '-u', 'origin', 'main');
+    }
+    if (r.status !== 0) onError?.(`chat sync: push failed (${lastLine(r.stderr)})`);
+    return r.status ?? 1;
+  }
+
+  const slot = pushQueue.get(dir);
+  if (slot) {
+    slot.again = true;
+    if (onError) slot.onError = onError;
+    return null;
+  }
+  const state = { again: false, onError };
+  pushQueue.set(dir, state);
+  (async () => {
+    try {
+      do {
+        state.again = false;
+        clearStuckRebase(dir);
+        await gitAsync(dir, 'add', '-A');
+        if ((await gitAsync(dir, 'diff', '--cached', '--quiet')).status !== 0) {
+          await gitAsync(dir, 'commit', '-qm', msg);
+        }
+        let r = await gitAsync(dir, 'push', '-q', '-u', 'origin', 'main');
+        if (r.status !== 0) {
+          const p = await gitAsync(dir, 'pull', '--rebase', '--autostash', '-q', 'origin', 'main');
+          if (p.status !== 0) {
+            await gitAsync(dir, 'rebase', '--abort');
+            state.onError?.(`chat sync: push failed (${lastLine(p.stderr)})`);
+            break;
+          }
+          r = await gitAsync(dir, 'push', '-q', '-u', 'origin', 'main');
+        }
+        if (r.status !== 0) state.onError?.(`chat sync: push failed (${lastLine(r.stderr)})`);
+      } while (state.again);
+    } finally {
+      pushQueue.delete(dir);
+    }
+  })();
   return null;
 }
 
@@ -134,3 +219,139 @@ export function writeName(id, title, messages, dir = chatsDir()) {
 
 // Name a chat when it has none, or when it has twice the messages it had when named.
 export const needsName = (named, messages) => messages > 0 && (!named || messages >= 2 * named.messages);
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const pad2 = (n) => String(n).padStart(2, '0');
+
+export function formatChatDate(ms, now = Date.now()) {
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const n = new Date(now);
+  const startToday = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+  const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  if (ms >= startToday) return `Today ${hhmm}`;
+  if (ms >= startToday - 86_400_000) return `Yest  ${hhmm}`;
+  if (d.getFullYear() === n.getFullYear()) return `${MONTHS[d.getMonth()]} ${String(d.getDate()).padStart(2, ' ')} ${hhmm}`;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} `;
+}
+
+export function dateBucketMatch(ms, bucket = 'all', now = Date.now()) {
+  if (!bucket || bucket === 'all') return true;
+  if (!Number.isFinite(ms)) return false;
+  const n = new Date(now);
+  const startToday = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+  if (bucket === 'today') return ms >= startToday;
+  if (bucket === 'yesterday') return ms >= startToday - 86_400_000 && ms < startToday;
+  if (bucket === 'week') return ms >= now - 7 * 86_400_000;
+  if (bucket === 'month') return ms >= now - 30 * 86_400_000;
+  // Explicit YYYY-MM-DD or YYYY-MM prefix match
+  const iso = new Date(ms).toISOString().slice(0, 10);
+  return iso.startsWith(bucket);
+}
+
+// Lightweight suffix strip so "embeddings" matches "embedding" and "migrations" matches "migration".
+const stem = (w) => (w.length >= 5 ? w.replace(/(?:ing|ed|es|s)$/, '') : w);
+
+function matchSnippet(texts, terms) {
+  for (const raw of texts) {
+    if (!raw) continue;
+    const flat = String(raw).replace(/\s+/g, ' ').trim();
+    const low = flat.toLowerCase();
+    for (const t of terms) {
+      let idx = low.indexOf(t);
+      let len = t.length;
+      if (idx < 0) {
+        const st = stem(t);
+        if (st !== t && st.length >= 4) {
+          idx = low.indexOf(st);
+          len = st.length;
+        }
+      }
+      if (idx >= 0) {
+        const start = Math.max(0, idx - 28);
+        const end = Math.min(flat.length, idx + len + 62);
+        return `${start > 0 ? '…' : ''}${flat.slice(start, end)}${end < flat.length ? '…' : ''}`;
+      }
+    }
+  }
+  return '';
+}
+
+// Ranked full-content search across titles, handover notes, messages, folders, devices and dates.
+// Supports inline tokens: @device / from:device, date:today|yesterday|week|month|YYYY-MM-DD, agent:claude|codex|agy.
+export function searchSessions(rows, query = '', { device = 'all', date = 'all', hostname = os.hostname(), now = Date.now() } = {}) {
+  let devFilter = device || 'all';
+  let dateFilter = date || 'all';
+  let agentFilter = '';
+  const terms = [];
+
+  for (const raw of String(query || '').trim().split(/\s+/).filter(Boolean)) {
+    const low = raw.toLowerCase();
+    if (low.startsWith('@') && low.length > 1) devFilter = low.slice(1);
+    else if (/^(?:from|device|pc):(.+)$/.test(low)) devFilter = low.replace(/^(?:from|device|pc):/, '');
+    else if (/^(?:date|when):(.+)$/.test(low)) dateFilter = low.replace(/^(?:date|when):/, '');
+    else if (/^agent:(.+)$/.test(low)) agentFilter = low.replace(/^agent:/, '');
+    else terms.push(low);
+  }
+
+  const hostLow = (hostname || '').toLowerCase();
+  const scored = [];
+  for (const s of rows) {
+    const machine = s.machine || hostname;
+    const machLow = (machine || '').toLowerCase();
+    if (devFilter === 'local' || devFilter === 'this') {
+      if (machLow !== hostLow) continue;
+    } else if (devFilter === 'remote' || devFilter === 'other') {
+      if (!machLow || machLow === hostLow) continue;
+    } else if (devFilter !== 'all') {
+      if (!machLow.includes(devFilter.toLowerCase())) continue;
+    }
+
+    if (!dateBucketMatch(s.mtimeMs, dateFilter, now)) continue;
+    if (agentFilter && !(s.provider || '').toLowerCase().includes(agentFilter)) continue;
+
+    if (!terms.length) {
+      scored.push({ row: s, score: 0, snippet: '' });
+      continue;
+    }
+
+    const titleLow = (s.title || '').toLowerCase();
+    const noteLow = (s.note || '').toLowerCase();
+    const isoDate = Number.isFinite(s.mtimeMs) ? new Date(s.mtimeMs).toISOString().slice(0, 10) : '';
+    const metaLow = [s.cwd, machine, s.provider, s.account, isoDate, formatChatDate(s.mtimeMs, now)].filter(Boolean).join(' ').toLowerCase();
+    const usersLow = (s.users || []).join('\n').toLowerCase();
+    const bodyLow = (s.body || []).join('\n').toLowerCase();
+
+    let total = 0;
+    let ok = true;
+    let bodyHit = false;
+    for (const t of terms) {
+      const st = stem(t);
+      const hitIn = (hay, weight) => {
+        if (!hay) return 0;
+        if (hay.includes(t)) return weight;
+        if (st !== t && st.length >= 4 && hay.includes(st)) return weight * 0.7;
+        return 0;
+      };
+      const wTitle = hitIn(titleLow, 10);
+      const wNote = hitIn(noteLow, 8);
+      const wMeta = hitIn(metaLow, 6);
+      const wUser = hitIn(usersLow, 4);
+      const wBody = hitIn(bodyLow, 2);
+      const best = Math.max(wTitle, wNote, wMeta, wUser, wBody);
+      if (!best) { ok = false; break; }
+      if (!wTitle && (wNote || wUser || wBody)) bodyHit = true;
+      total += wTitle + wNote + wMeta + wUser + wBody;
+    }
+    if (!ok) continue;
+
+    // Gentle recency tie-breaker (up to +2 points for very recent chats).
+    const ageDays = Math.max(0, (now - (s.mtimeMs || 0)) / 86_400_000);
+    total += 2 / (1 + ageDays / 7);
+    const snippet = bodyHit ? matchSnippet([s.note, ...(s.users || []), ...(s.body || [])], terms) : '';
+    scored.push({ row: s, score: total, snippet });
+  }
+
+  scored.sort((a, b) => (terms.length ? b.score - a.score || (b.row.mtimeMs || 0) - (a.row.mtimeMs || 0) : (b.row.mtimeMs || 0) - (a.row.mtimeMs || 0)));
+  return scored.map(({ row, snippet }) => (snippet ? { ...row, snippet } : row));
+}

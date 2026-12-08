@@ -9,7 +9,7 @@ import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, forecast } from './usage.js';
 import { listSessions, chatTitle } from './adapters.js';
-import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pushChats, codeWarning, readNames, writeName, needsName, nameKey } from './chats.js';
+import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pullChatsAsync, pushChats, codeWarning, readNames, writeName, needsName, nameKey, formatChatDate, searchSessions } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 import {
   AGENT_COLOR,
@@ -21,6 +21,7 @@ import {
   isNewlineKey,
   editPrompt,
   decodeKey,
+  decodeRaw,
   wordBoundaryLeft,
   wordBoundaryRight,
   lineHome,
@@ -353,16 +354,24 @@ export function normSelection(sel) {
 const SLASH_ROWS = 6;
 const recentCmdsFile = () => path.join(getHydraHome(), 'recent-commands.json');
 
-export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir(), updateNotice = '', setTerminalTitle, nameWriter = process.env.HYDRA_TITLES === 'off' ? null : nameChat }) {
+export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sessions = null, onDone, run = runTurn, noteWriter = updateNote, chatDir = chatsDir(), updateNotice = '', pullError = null, setTerminalTitle, nameWriter = process.env.HYDRA_TITLES === 'off' ? null : nameChat }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
-  // Ink drops the key name for keys like Ctrl+Home, so keep the raw bytes for decodeKey.
   const { internal_eventEmitter: inputEvents } = useStdin();
   const rawKey = useRef('');
+  // Ink 5's useInput parser crashes on Kitty CSI-u / modified nav keys (e.g. Insert).
+  // Capture the raw bytes before Ink parses them, pass a harmless token so useInput still batches updates.
   useEffect(() => {
-    const keep = (chunk) => { rawKey.current = String(chunk); };
-    inputEvents?.prependListener('input', keep);
-    return () => inputEvents?.removeListener('input', keep);
+    if (!inputEvents) return undefined;
+    const orig = inputEvents.emit;
+    inputEvents.emit = function (ev, ...args) {
+      if (ev === 'input') {
+        rawKey.current = String(args[0] ?? '');
+        return orig.call(this, ev, ' ');
+      }
+      return orig.call(this, ev, ...args);
+    };
+    return () => { inputEvents.emit = orig; };
   }, [inputEvents]);
   const [cfg, setCfg] = useState(initialCfg);
   const [, setSize] = useState(0);
@@ -416,6 +425,10 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const [menuFilter, setMenuFilter] = useState('');
   const [sel, setSel] = useState(0);
   const [find, setFind] = useState(null);
+  const [deviceFilter, setDeviceFilter] = useState('all');
+  const [dateFilter, setDateFilter] = useState('all');
+  const [syncTick, setSyncTick] = useState(0);
+  const [syncing, setSyncing] = useState(false);
   const [chatOn, setChatOn] = useState(false);
   const [verboseTools, setVerboseTools] = useState(false);
   const [mouseOn, setMouseOn] = useState(true);
@@ -424,7 +437,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const [recentCmds, setRecentCmds] = useState(() => {
     try { return [...new Set(JSON.parse(fs.readFileSync(recentCmdsFile(), 'utf8')).map((cmd) => cmd === '/quit' ? '/exit' : cmd))]; } catch { return []; }
   });
-  const [toast, setToast] = useState('');
+  const [toast, setToast] = useState(() => pullError || '');
   const [selection, setSelection] = useState(null);
   const [, bump] = useState(0);
   const [scroll, setScroll] = useState(0);
@@ -453,10 +466,30 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   }, [busy]);
 
   const searching = find !== null;
+  const localHost = os.hostname();
   const listRows = useMemo(() => sessions || [
-    ...listChats({ dir: chatDir, limit: searching ? 500 : 4 }).map((chat) => ({ chat, id: chat.id, provider: chat.last?.agent || 'claude', account: chat.last?.account, pct: 0, mtimeMs: Date.parse(chat.updatedAt), cwd: chat.cwd, from: chat.machine === os.hostname() ? '' : `[${chat.machine}] `, title: chat.title, users: chat.entries.filter((e) => e.kind === 'user').map((e) => e.text) })),
-    ...listSessions({ limit: searching ? 1000 : 6 }).map((s) => ({ ...s, users: s.messages.filter((m) => m.role === 'user').map((m) => m.text) })),
-  ], [sessions, chatOn, searching]);
+    ...listChats({ dir: chatDir, limit: searching ? 500 : 10 }).map((chat) => ({
+      chat,
+      id: chat.id,
+      provider: chat.last?.agent || 'claude',
+      account: chat.last?.account,
+      pct: 0,
+      mtimeMs: Date.parse(chat.updatedAt),
+      cwd: chat.cwd,
+      machine: chat.machine || localHost,
+      note: chat.note || '',
+      title: chat.title,
+      users: chat.entries.filter((e) => e.kind === 'user').map((e) => e.text),
+      body: chat.entries.filter((e) => e.kind === 'text').map((e) => e.text),
+    })),
+    ...listSessions({ limit: searching ? 1000 : 10 }).map((s) => ({
+      ...s,
+      machine: localHost,
+      note: '',
+      users: s.messages.filter((m) => m.role === 'user').map((m) => m.text),
+      body: s.messages.filter((m) => m.role === 'assistant').map((m) => m.text),
+    })),
+  ], [sessions, chatOn, searching, syncTick]);
 
   // AI names (Haiku) for the rows on screen, made in the background and shared through the chats folder.
   const [names, setNames] = useState(() => readNames(chatDir));
@@ -469,7 +502,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
       if (!title) return false;
       try { writeName(id, title, users.length, chatDir); } catch {}
       setNames((n) => ({ ...n, [nameKey(id)]: { title, messages: users.length } }));
-      pushChats(chatDir);
+      pushChats(chatDir, { onError: (e) => flash(e) });
       return true;
     } finally {
       naming.current.delete(id);
@@ -486,12 +519,15 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
     return () => { alive = false; };
   }, [chatOn, listRows, nameWriter]);
 
+  const knownDevices = useMemo(() => {
+    const others = [...new Set(listRows.map((s) => s.machine).filter((m) => m && m !== localHost))];
+    return ['all', 'local', ...(others.length > 1 ? ['remote'] : []), ...others];
+  }, [listRows, localHost]);
+
   const recent = useMemo(() => {
-    const words = (find || '').toLowerCase().split(/\s+/).filter(Boolean);
-    return listRows
-      .map((s) => ({ ...s, title: `${s.from || ''}${names[nameKey(s.id)]?.title || s.title}` }))
-      .filter((s) => words.every((w) => [s.title, s.cwd, s.provider, s.account].join(' ').toLowerCase().includes(w)));
-  }, [listRows, names, find]);
+    const named = listRows.map((s) => ({ ...s, title: names[nameKey(s.id)]?.title || s.title }));
+    return searchSessions(named, find || '', { device: deviceFilter, date: dateFilter, hostname: localHost });
+  }, [listRows, names, find, deviceFilter, dateFilter, localHost]);
 
   const picks = useMemo(() => ({}), [cfg]);
   const warned = useMemo(() => new Set(), []);
@@ -735,7 +771,7 @@ ${note}` : ran.length ? `${text}
   };
 
   const save = () => {
-    if (saveChat(conv.current, { cwd, dir: chatDir })) pushChats(chatDir);
+    if (saveChat(conv.current, { cwd, dir: chatDir })) pushChats(chatDir, { onError: (e) => flash(e) });
   };
   const openChat = (entries = [], session = null, lastTarget = null, saved = null) => {
     conv.current = {
@@ -773,8 +809,20 @@ ${note}` : ran.length ? `${text}
     if (cmd === '/resume') {
       setChatOn(false);
       setFind(arg || '');
+      setDeviceFilter('all');
+      setDateFilter('all');
       setSel(0);
-      return setFocus('sessions');
+      setFocus('sessions');
+      if (!sessions) {
+        setSyncing(true);
+        pullChatsAsync(chatDir).then((err) => {
+          setSyncing(false);
+          setNames(readNames(chatDir));
+          setSyncTick((n) => n + 1);
+          if (err) flash(err);
+        });
+      }
+      return;
     }
     if (cmd === '/new') {
       openChat();
@@ -994,7 +1042,8 @@ ${note}` : ran.length ? `${text}
   scrollNow.current = effScroll;
   const scrollBy = (delta) => setScroll((v) => Math.max(0, Math.min(maxScroll, Math.min(v, maxScroll) + delta)));
 
-  useInput((input, key) => {
+  useInput(() => {
+    const input = rawKey.current;
     // Any input other than a second Ctrl+C cancels "press Ctrl+C again to quit".
     const armedAt = quitArmed.current;
     quitArmed.current = 0;
@@ -1094,7 +1143,7 @@ ${note}` : ran.length ? `${text}
       return;
     }
 
-    const ev = decodeKey(input, { ...key, raw: key.raw ?? rawKey.current });
+    const ev = decodeRaw(input);
     if (ev.kind === 'noop') return;
 
     if (ev.kind === 'ctrl' && ev.ch === 'c') {
@@ -1134,12 +1183,14 @@ ${note}` : ran.length ? `${text}
     if (focus === 'menu') {
       const opts = filteredOptions(CHIPS[chip]);
       if (ev.kind === 'escape') {
-        if (menuFilter) setMenuFilter('');
-        else setFocus('prompt');
+        setMenuFilter('');
+        setFocus('prompt');
       } else if (ev.kind === 'tab') {
         const next = (chip + (ev.shift ? 3 : 1)) % 4;
         openMenu(next);
-      } else if (ev.kind === 'up') setMenuIdx((i) => (i + opts.length - 1) % opts.length);
+      } else if (ev.kind === 'left') openMenu((chip + 3) % 4);
+      else if (ev.kind === 'right') openMenu((chip + 1) % 4);
+      else if (ev.kind === 'up') setMenuIdx((i) => (i + opts.length - 1) % opts.length);
       else if (ev.kind === 'down') setMenuIdx((i) => (i + 1) % opts.length);
       else if (ev.kind === 'pageUp') setMenuIdx((i) => Math.max(0, i - MENU_MAX));
       else if (ev.kind === 'pageDown') setMenuIdx((i) => Math.min(opts.length - 1, i + MENU_MAX));
@@ -1176,15 +1227,27 @@ ${note}` : ran.length ? `${text}
     }
 
     if (focus === 'sessions') {
-      const s = recent[sel];
-      if (ev.kind === 'escape' || (ev.kind === 'up' && sel === 0)) {
-        if (ev.kind === 'escape') setFind(null);
+      const safeIdx = recent.length ? Math.min(sel, recent.length - 1) : 0;
+      const s = recent[safeIdx];
+      const DATE_BUCKETS = ['all', 'today', 'yesterday', 'week', 'month'];
+      if (ev.kind === 'escape') {
+        setFind(null);
+        setDeviceFilter('all');
+        setDateFilter('all');
         setFocus('prompt');
-      } else if (ev.kind === 'up') setSel((i) => i - 1);
-      else if (ev.kind === 'down') setSel((i) => Math.min(recent.length - 1, i + 1));
+      } else if (ev.kind === 'up' && safeIdx === 0 && !searching) {
+        setFocus('prompt');
+      } else if (ev.kind === 'up') setSel((i) => Math.max(0, i - 1));
+      else if (ev.kind === 'down') setSel((i) => Math.min(Math.max(0, recent.length - 1), i + 1));
       else if (ev.kind === 'pageUp') setSel((i) => Math.max(0, i - 8));
-      else if (ev.kind === 'pageDown') setSel((i) => Math.min(recent.length - 1, i + 8));
-      else if (ev.kind === 'return' && s?.chat) {
+      else if (ev.kind === 'pageDown') setSel((i) => Math.min(Math.max(0, recent.length - 1), i + 8));
+      else if (ev.kind === 'tab') {
+        setDeviceFilter((d) => knownDevices[(knownDevices.indexOf(d) + 1) % knownDevices.length]);
+        setSel(0);
+      } else if (ev.kind === 'ctrl' && ev.ch === 'd') {
+        setDateFilter((d) => DATE_BUCKETS[(DATE_BUCKETS.indexOf(d) + 1) % DATE_BUCKETS.length]);
+        setSel(0);
+      } else if (ev.kind === 'return' && s?.chat) {
         const here = s.chat.machine === os.hostname() && s.chat.last;
         if (here) setOverride({ agent: s.chat.last.agent, account: s.chat.last.account });
         const notes = resumeNotes(s.chat, cwd).map((text) => ({ kind: 'notice', text }));
@@ -1193,8 +1256,20 @@ ${note}` : ran.length ? `${text}
         const account = s.account || 'default';
         setOverride({ agent: s.provider, account });
         openChat(fromSession(s), s.id, { agent: s.provider, account });
-      } else if (ev.kind === 'text' && ev.text === 'h' && s) openChat(fromSession(s));
-      else typeIntoPrompt();
+      } else if ((ev.kind === 'ctrl' && ev.ch === 'h' || (!searching && ev.kind === 'text' && ev.text === 'h')) && s) {
+        openChat(fromSession(s));
+      } else if (searching && ev.kind === 'backspace') {
+        setFind((f) => (f || '').slice(0, -1));
+        setSel(0);
+      } else if (searching && ev.kind === 'ctrl' && ev.ch === 'u') {
+        setFind('');
+        setSel(0);
+      } else if (searching && ev.kind === 'text') {
+        setFind((f) => (f || '') + ev.text);
+        setSel(0);
+      } else if (!searching) {
+        typeIntoPrompt();
+      }
       return;
     }
 
@@ -1517,6 +1592,16 @@ ${note}` : ran.length ? `${text}
   });
   screenMapRef.current = { rows: rowMap, promptRows: promptRowMap, promptCopy };
 
+  const safeSel = recent.length ? Math.min(sel, recent.length - 1) : 0;
+  const activeRow = focus === 'sessions' ? recent[safeSel] : null;
+  const filterTags = [
+    deviceFilter !== 'all' && `device:${deviceFilter === 'local' ? 'this PC' : deviceFilter}`,
+    dateFilter !== 'all' && `date:${dateFilter}`,
+    syncing && 'syncing…',
+  ].filter(Boolean).join(' · ');
+  const previewText = activeRow && (activeRow.snippet
+    || (searching && [activeRow.machine || localHost, activeRow.cwd, activeRow.note?.split('\n')[0]].filter(Boolean).join(' · ')));
+
   const panel = h(Box, { flexDirection: 'column', width: panelW },
     header(!emblem),
     menu,
@@ -1524,17 +1609,32 @@ ${note}` : ran.length ? `${text}
     suggestBar,
     promptBox,
     h(Box, { flexDirection: 'column', marginTop: 1 },
-      h(Text, { bold: true }, find === null ? 'Recent sessions  (/resume to see all)' : `All sessions${find ? ` matching "${find}"` : ''} (${recent.length})`),
+      h(Box, { justifyContent: 'space-between' },
+        h(Text, { bold: true }, find === null ? 'Recent sessions  (/resume to see all)' : `All sessions${find ? ` matching "${find}"` : ''} (${recent.length})`),
+        filterTags ? h(Text, { color: 'cyan' }, `[${filterTags}]`) : null),
       recent.length
-        ? recent.slice(top, top + listH).map((s, j) => [s, top + j]).map(([s, i]) => h(Box, { key: `${s.provider}-${s.id}` },
-            h(Text, { inverse: focus === 'sessions' && i === sel },
-              h(Text, { color: AGENT_COLOR[s.provider] }, s.provider.padEnd(7)),
-              `${((s.account === 'default' ? 'main' : s.account) || 'main').padEnd(10)} ${String(Math.round(s.pct)).padStart(3)}%  ${ago(s.mtimeMs).padStart(4)}  ${s.title.slice(0, Math.max(10, panelW - 32))}`)))
-        : h(Text, { dimColor: true }, find ? 'no match' : 'none yet')),
+        ? recent.slice(top, top + listH).map((s, j) => [s, top + j]).map(([s, i]) => {
+            const dev = s.machine && s.machine !== localHost ? s.machine : 'local';
+            const isRemote = dev !== 'local';
+            const dateStr = formatChatDate(s.mtimeMs);
+            const acct = (s.account === 'default' ? 'main' : s.account) || 'main';
+            const titleW = Math.max(10, panelW - 41);
+            return h(Box, { key: `${s.provider}-${s.id}` },
+              h(Text, { inverse: focus === 'sessions' && i === safeSel },
+                h(Text, { color: AGENT_COLOR[s.provider] }, s.provider.padEnd(7)),
+                `${acct.slice(0, 7).padEnd(8)} `,
+                h(Text, { dimColor: true }, `${dateStr.padEnd(11)} `),
+                h(Text, { color: isRemote ? 'magenta' : undefined, dimColor: !isRemote }, `${dev.slice(0, 10).padEnd(10)} `),
+                (s.title || '').slice(0, titleW)));
+          })
+        : h(Text, { dimColor: true }, find || filterTags ? 'no match' : 'none yet'),
+      previewText ? h(Text, { color: activeRow.snippet ? 'cyan' : undefined, dimColor: !activeRow.snippet, wrap: 'truncate' }, `  ↳ ${previewText.slice(0, Math.max(20, panelW - 5))}`) : null),
     h(Box, { flexDirection: 'column', marginTop: 1 }, h(Text, { bold: true }, 'Usage'), h(UsagePanel, { cfg })),
     h(Box, { marginTop: 1 },
       h(Text, { color: toast ? 'green' : undefined, dimColor: !toast, wrap: 'truncate' },
-        toast || (focus === 'sessions' ? 'Enter resume · h hand off to the selected agent · Wheel/↑↓ browse · Esc back'
+        toast || (focus === 'sessions'
+          ? (searching ? 'Type to search (@pc date:yesterday) · Tab device · Ctrl+D date · Enter resume · Ctrl+H hand off · Esc back'
+            : 'Enter resume · h hand off · Tab device · Ctrl+D date · /resume search · Esc back')
           : focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · type to filter · ←→ Enter Esc`
           : 'Enter start · Shift/Alt+Enter newline · Tab/click pickers · ↓ sessions · /effort /model /help · Esc quit'))));
   return h(Box, { paddingX: 1, width: columns, flexDirection: 'column' }, panel,
@@ -1549,14 +1649,16 @@ export async function runHome(props = {}) {
   // Alt-screen + button-motion SGR mouse (wheel scroll, click dropdowns, drag-to-copy) + Kitty CSI-u & modifyOtherKeys for Shift/Alt+Enter.
   if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1002h\x1b[?1006h\x1b[>4;1m\x1b[>1u');
   const setTerminalTitle = tty ? (title) => process.stdout.write(terminalTitleSequence(title)) : undefined;
-  const app = render(h(Home, { setTerminalTitle, ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
+  const app = render(h(Home, { setTerminalTitle, pullError, ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
   try {
     await app.waitUntilExit();
   } finally {
     if (tty) process.stdout.write('\x1b[<u\x1b[>4;0m\x1b[?1002l\x1b[?1006l\x1b[?1049l' + terminalTitleSequence(''));
   }
   if (pullError) console.error(pullError);
-  pushChats(chatsDir(), { wait: true });
+  let pushErr = null;
+  pushChats(chatsDir(), { wait: true, onError: (e) => (pushErr = e) });
+  if (pushErr) console.error(pushErr);
   const warn = codeWarning(props.cwd || process.cwd());
   if (warn) console.error(warn);
   return result;
