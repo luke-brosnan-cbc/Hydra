@@ -164,6 +164,42 @@ export function decodeKey(input = '', key = {}) {
   return { kind: 'noop' };
 }
 
+// Decodes raw stdin bytes directly without Ink's useInput parser (which crashes on Kitty CSI-u and some nav/Insert keys).
+export function decodeRaw(chunk = '') {
+  const raw = String(chunk ?? '');
+  if (!raw) return { kind: 'noop' };
+  if (raw === '\x1b') return { kind: 'escape' };
+  if (raw === '\r') return { kind: 'return' };
+  if (raw === '\n' || raw === '\x1b\r' || raw === '\x1b\n') return { kind: 'newline' };
+  if (raw === '\t') return { kind: 'tab', shift: false };
+  if (raw === '\x7f' || raw === '\b') return { kind: 'backspace' };
+  if (raw === '\x1b\x7f' || raw === '\x1b\b') return { kind: 'deleteWordBack' };
+  if (raw.length === 1 && raw.charCodeAt(0) >= 1 && raw.charCodeAt(0) <= 26) {
+    return { kind: 'ctrl', ch: String.fromCharCode(raw.charCodeAt(0) + 96), shift: false, alt: false };
+  }
+  if (raw === '\x1b[5~' || /^\x1b\[5;\d+~$/.test(raw)) return { kind: 'pageUp' };
+  if (raw === '\x1b[6~' || /^\x1b\[6;\d+~$/.test(raw)) return { kind: 'pageDown' };
+  if (raw === '\x1bOA') return { kind: 'up' };
+  if (raw === '\x1bOB') return { kind: 'down' };
+  if (raw === '\x1bOC') return { kind: 'right' };
+  if (raw === '\x1bOD') return { kind: 'left' };
+  if (raw === '\x1bOH') return { kind: 'home' };
+  if (raw === '\x1bOF') return { kind: 'end' };
+  if (raw.length === 2 && raw[0] === '\x1b') {
+    const ch = raw[1].toLowerCase();
+    if (ch === 'b') return { kind: 'wordLeft' };
+    if (ch === 'f') return { kind: 'wordRight' };
+    if (ch === 'm' || ch === 'c') return { kind: 'alt', ch };
+    return { kind: 'noop' };
+  }
+  // Bracketed paste: unwrap markers and pass through as plain text.
+  if (raw.startsWith('\x1b[200~')) {
+    const body = raw.replace(/^\x1b\[200~/, '').replace(/\x1b\[201~$/, '');
+    return decodeKey(body, { raw: body });
+  }
+  return decodeKey(raw, { raw });
+}
+
 export function wordBoundaryLeft(text, pos) {
   let i = Math.max(0, pos);
   while (i > 0 && /\s/.test(text[i - 1])) i--;
