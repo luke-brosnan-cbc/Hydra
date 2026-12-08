@@ -1,120 +1,178 @@
-# Hydra
+<p align="center">
+  <img src="assets/hydra-banner.jpg" alt="Hydra: One terminal for Claude, Codex and Antigravity" width="100%" />
+</p>
 
-Hydra is one front end for Claude Code, Codex and Antigravity (`agy`), across all your accounts. It runs the real agents without changing them. When a task needs to move, Hydra writes a handoff, ends the session and starts the next one with the handoff loaded. The next session can use another agent, another account, another model or a fresh context window.
+<p align="center">
+  <a href="https://github.com/luke-brosnan-cbc/Hydra/releases/latest">
+    <img src="https://img.shields.io/badge/version-0.1.5-2dd4bf?style=flat-square" alt="Version 0.1.5" />
+  </a>
+  <img src="https://img.shields.io/badge/node-%3E%3D20-38bdf8?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 20+" />
+  <img src="https://img.shields.io/badge/Claude_Code-d97757?style=flat-square" alt="Claude Code" />
+  <img src="https://img.shields.io/badge/Codex-10a37f?style=flat-square" alt="Codex" />
+  <img src="https://img.shields.io/badge/Antigravity-4285f4?style=flat-square" alt="Antigravity" />
+  <img src="https://img.shields.io/badge/license-MIT-818cf8?style=flat-square" alt="MIT License" />
+</p>
 
-Hydra hands off before the context gets large and turns off auto-compaction. A long context makes every turn cost more, so early handoffs cut token use.
+<p align="center">
+  <strong>Stop juggling terminals, rate limits, and half-finished chats across AI coding agents.</strong><br/>
+  Hydra puts Claude Code, Codex, and Antigravity (<code>agy</code>) behind one terminal UI. It adds automatic routing, account failover, early handoffs, and cross-machine chat sync.
+</p>
 
-## Requirements
+---
+
+## Why Hydra
+
+Most developers switch between Claude, Codex, and Gemini throughout the day. Each CLI has its own session store, usage limits, and terminal quirks. Hydra runs the real CLIs untouched and connects them into one workflow.
+
+| Capability | What Hydra does |
+|---|---|
+| **One chat, three engines** | Switch between Claude Code, Codex, and Antigravity mid-conversation without losing context. |
+| **Automatic failover** | When an account hits its rate limit mid-reply, Hydra moves the prompt to the next account or agent automatically. |
+| **Lower token spend** | Hydra turns off auto-compaction and hands off to a fresh window before context bloats past 70%. |
+| **Smart `/resume`** | Search across chat titles, handover notes, and full message content, then filter by device (`Tab`) or date (`Ctrl+D`). |
+| **Cross-machine sync** | Sync chats through a private git repo. Start a task on your desktop at night and continue on your laptop in the morning. |
+| **Clean terminal UX** | Styled Markdown, Unicode LaTeX math, collapsible tool bursts, click-to-switch pickers, drag-to-copy, and live VS Code tab titles. |
+
+```mermaid
+flowchart LR
+    U[Your prompt] --> R{Route & Pickers}
+    R --> A1[Claude Code]
+    R --> A2[Codex]
+    R --> A3[Antigravity]
+    A1 & A2 & A3 --> B{Usage & Context Watch}
+    B -->|Limit hit| F[Auto-failover to next account or agent]
+    B -->|Past 70% context| H[Rolling handover note -> fresh session]
+    B -->|Turn saved| S[Private git chat sync across PCs]
+```
+
+## Quick start
+
+### Requirements
 
 - Node.js 20 or newer
-- `claude`, `codex` or `agy` on your PATH
-- GitHub CLI (`gh`) signed in with access to the private Hydra repo for release updates, plus npm and tar
+- At least one agent CLI on your `PATH`: `claude`, `codex`, or `agy`
+- GitHub CLI (`gh`), `npm`, and `tar` for automatic stable release updates
 
-## Install
+### Install
 
 ```powershell
-cd C:\dev\Hydra
+git clone https://github.com/luke-brosnan-cbc/Hydra.git
+cd Hydra
 npm install
 npm link
 ```
 
 If PowerShell blocks `hydra.ps1`, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, or use `hydra.cmd`.
 
-Then run these two commands once:
+### First-time setup
 
 ```powershell
-hydra hooks         # print the Claude Code settings, then merge them into ~/.claude/settings.json
+hydra hooks         # print Claude Code hooks, then merge into ~/.claude/settings.json
 hydra sync-skills   # install the handoff and hydra-switch skills for every agent and account
-hydra doctor        # check installed CLIs, hooks, skills and accounts
+hydra doctor        # verify CLIs, hooks, skills, accounts, and VS Code terminal titles
 ```
 
-To publish a stable release, bump the version in `package.json` and `package-lock.json`, run `npm test`, and push the commit to `main`. From that commit, archive the tracked source and publish it with the matching version tag. For example, in PowerShell:
+Run `hydra` in any project folder to open the home screen.
+
+> **VS Code sidebar titles:** Add `"terminal.integrated.tabs.title": "${sequence}"` to your VS Code `settings.json` so terminal tabs display the active chat name instead of `node`. `hydra doctor` checks this for you.
+
+---
+
+## Core workflows
+
+### Home screen and pickers
+
+Four pickers sit in the top right: `agent`, `account`, `model`, and `effort`.
+
+- Click any picker to open it, or press `Tab` to focus pickers.
+- While a picker is open, press `←` or `→` to move to the adjacent picker. Type to filter long model lists, press `Enter` to select, or press `Esc` to return to the prompt.
+- `main` uses your normal login. `auto` selects the account with the most usage left and avoids accounts forecast to fill within 30 minutes.
+- Run `/default` to save the active agent, model, and effort as your defaults, or `/default reset` to restore built-in defaults (`opus`, `gpt-6.2-sol`, `gemini-4-neon-medium` at `medium` effort).
+- Run `/models` or `hydra models --refresh` to pull live model catalogs from installed CLIs.
+
+### Smart `/resume` and cross-machine sync
+
+Hydra saves every chat to `~/.hydra/chats` after each turn. Connect a private git repo once on each machine to sync chats everywhere:
 
 ```powershell
-$version = node -p 'require("./package.json").version'
-$releaseCommit = git rev-parse HEAD
-$releaseDir = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) "hydra-release-$([guid]::NewGuid())")
-$releaseAsset = Join-Path $releaseDir.FullName "hydra.tar.gz"
-git archive --format=tar.gz --output=$releaseAsset $releaseCommit
-gh release create "v$version" $releaseAsset --target $releaseCommit --title "Hydra v$version" --generate-notes --latest
+hydra chats init https://github.com/<you>/hydra-chats.git
 ```
 
-## The home screen
+- Hydra pulls chats at startup and when you run `/resume`, and pushes after each turn and on exit.
+- On the original machine, Hydra resumes the native agent session. On another machine, Hydra starts a fresh session loaded with the rolling handover note, recent exchanges, and git state.
+- Type `/resume` to browse all Hydra chats and local native sessions sorted by time, with **date** and **device** columns (`local` or remote machine name).
+- Start typing in `/resume` to search across titles, AI names, handover notes, and message bodies. Use inline tokens like `@pc1`, `date:yesterday`, `date:2026-12-07`, or `agent:codex`, or press `Tab` to cycle devices and `Ctrl+D` to cycle date windows.
+- A preview line (`↳`) shows the matching excerpt from inside the conversation so you can pinpoint the right chat before opening it.
 
-Run `hydra` in a project folder.
+> Keep your chat sync repo private because saved chats contain file paths and code snippets. Hydra does not sync your code. Push your git branch before you switch machines.
 
-- On startup, Hydra checks GitHub for the latest stable release. It installs newer versions into `~/.hydra/releases` and uses the new version for that launch. If GitHub or the install is unavailable, it starts the newest installed version and reports the outcome. Run `hydra --version` to see the active version or `hydra --update` to check without opening a chat. Set `HYDRA_UPDATE=off` to run the checkout directly during development.
-- Hydra sends the active chat name to the terminal. In VS Code, set `"terminal.integrated.tabs.title": "${sequence}"` to show it in the terminal sidebar. An empty chat uses `Hydra` as its terminal title. Use `/new` when starting a separate task.
-- The top right shows four pickers: `agent`, `account`, `model` and `effort`. `main` is your normal login, and `auto` picks the account with the most usage left. The `model` and `effort` pickers always show the model and effort in use.
-- Each agent starts on its best everyday model at medium effort: Claude `opus`, Codex `gpt-6.2-sol` and Antigravity `gemini-4-neon-medium`. In a picker, `default` marks the default option and the grey text beside each option tells you what it is. To make your current agent, model and effort the new defaults, run `/default`. To go back to Hydra's defaults for the current agent, run `/default reset`.
-- Click a picker to open it. Click it again, or click outside, to close it. You can also press Tab, use the arrow keys or mouse wheel, type to filter long model lists, and press Enter. Ctrl+R resets the pickers to automatic.
-- Hydra reads live model lists from Codex (`~/.codex/models_cache.json`), Claude settings, and `agy models`. Run `/models` or `hydra models --refresh` to refresh them at any time.
-- Type a task and press Enter to open the chat. Press Shift+Enter, Alt+Enter, Ctrl+Enter, or `\` then Enter to add a new line.
-- Type `@` and part of a path, then press Tab to complete project file names.
-- Press the down arrow or scroll the mouse wheel to browse recent sessions from any agent or account. Type `/resume` and press Enter to search every Hydra chat and native session on your machines.
-- Hydra names each session in the list with a short title, such as "Hydra Issues 9-13 and Failover". A Haiku call on your Claude account makes the name in the background. Until it is ready, the list shows the first message. For a session that continues a handover, the list shows `↪` and the handover's objective. Hydra makes a new name when a session has twice as many messages as it had when it was named. An open chat shows its name at the top right, above the prompt box. The names are saved in `~/.hydra/chats/titles`, so they sync with your chats. Set `HYDRA_TITLES=off` to stop this.
+### In-chat experience
 
-## The chat
+- **Steer mid-task:** Type while an agent works. Hydra pauses after the current tool call finishes and resumes with your new message included.
+- **Handover notes:** After 12k characters (and every 6k new characters), Hydra updates a concise handover note in the background. It uses Claude Haiku first, then Codex `gpt-6-luna`, then an extractive summary. Press `Ctrl+O` or run `/note` to inspect it.
+- **Usage forecasting and failover:** Hydra warns when an account will fill within an hour. If an account hits its limit during a turn, Hydra retries the prompt on the next available account or agent automatically. Set `HYDRA_FAILOVER=off` to disable.
+- **Clean copy and math:** Drag to highlight and copy without box borders or artificial line wraps. LaTeX renders inline as Unicode (`\hat{\beta}` -> `β̂`, `x^2` -> `x²`).
 
-The chat stays inside Hydra. Hydra runs each message through the agent's headless streaming mode (`claude -p`, `codex exec`, `agy --output-format stream-json --dangerously-skip-permissions`) and formats Markdown headings, code blocks, lists and tables in its own transcript. It shows LaTeX math (`$...$`, `$$...$$`, `\(...\)`) as Unicode, so `\hat{\beta}` reads as `β̂` and `x^2` as `x²`.
+---
 
-- Your messages have a shaded background, so you can tell them apart from the replies when you scroll back. The title takes the colours of the current provider (orange Claude, green OpenAI, blue Gemini), with the provider's mark next to it.
-- While an agent works, Hydra shows a pulsing symbol in that provider's style (`✻` for Claude, `◈` for Codex, `✦` for Gemini), with the active step, tool count and elapsed time.
-- If Claude or Codex makes a plan, the plan shows under that line: `✓` done, `▸` in progress, `○` to do. When a reply ends, one line sums it up, for example `✓ done in 1m 15s · 3 tool calls · edited 2 files: a.js, b.js · plan 4/5`.
-- Repetitive read and search tool bursts collapse automatically so they do not flood the window. Press Ctrl+T or run `/tools` to expand every tool call.
-- Scroll the chat with the mouse wheel, PgUp and PgDn, Alt+Up and Alt+Down, or Ctrl+Home and Ctrl+End. A scrollbar on the right shows your position. When the prompt has more than one line, Ctrl+Home and Ctrl+End jump to its start and end instead.
-- A prompt longer than 7 lines scrolls inside the box, with its own scrollbar. Use the wheel over the box, or the arrow keys.
-- Esc closes an open picker and the slash-command or file suggestion list.
-- Drag the mouse across any text in the chat or prompt box to highlight it and copy it to the clipboard. Hydra copies the text without box borders, and it joins lines that only wrap on screen, so a long path or command in a code block copies as one line. If you turn the wheel during a drag, the highlight stays on the text. Turn the wheel over a long prompt to scroll the prompt box. You can also press Ctrl+Y to copy the last reply, run `/copy code` for the last code block, or press Alt+M to toggle raw terminal selection.
-- In the prompt box, Left, Right, Up and Down move across wrapped and multiline text. Up and Down at the top or bottom recall earlier messages in the chat.
-- Ctrl+Z undoes the last change to the prompt. A paste or a deletion is one step. Typing without a pause of 1 second is one step. Press Ctrl+Z again to go back further.
-- Each reply starts with a line that names the agent, account, model and effort. When Claude reports the model it runs, the line adds it, for example `✓ claude-opus-5-5`.
-- With the same agent and model, Hydra resumes the native session. On Claude or Codex, an account change copies the session file so history and prompt cache carry over.
-- When the agent changes, the new agent gets the handover note, the last 3 exchanges, and the git state.
-- If an agent or account runs out of usage during a reply, Hydra sends the same message to the next account. If that agent has no account left, Hydra sends the message to another agent, even if you picked the first agent by hand. The new agent gets the chat, the tool calls the first agent ran, and the git state. You do not type the prompt again. Set `HYDRA_FAILOVER=off` to stop this.
-- Hydra forecasts each usage window from its average rate so far. When the current account is on track to fill within an hour, the chat warns you once. In `auto` account mode, an account that will fill within 30 minutes counts as full, so new work goes to another account first.
-- Once a chat passes 12k characters, Hydra updates the handover note in the background each time about 6k new characters arrive. A handoff also sends the messages that the note does not cover yet. The note uses Claude Haiku on the Claude account with the most usage left. If every Claude account is near its limit, or Haiku fails, Codex's lightest model (`gpt-6-luna`, low effort) writes the note. If that also fails, Hydra writes an extractive summary. Chat names use the same order. Press Ctrl+O or run `/note` to inspect it.
-- When context passes 70% (set `HYDRA_THRESHOLD` to change it), the next message starts a fresh session with the handover note. Run `/compact` to do this at any time.
-- You can type while the agent works. Your message does not wait for the whole reply. When the agent's current tool call finishes, Hydra pauses the agent and resumes the same session with your message added, so the agent takes it into account and carries on. A tool call is never cut off part way. If the agent runs no more tools, your message goes when the reply ends.
-- Run `/stop` to stop a running reply. Messages that were not sent yet go back to the prompt box. Send a message to carry on from where the agent stopped.
-- Esc does not stop the agent. When nothing is running, Esc returns to the home screen. Ctrl+C copies a highlighted selection. With no selection, Ctrl+C asks "Press Ctrl+C again to quit". Press it again within 3 seconds to quit. Any other key or click cancels.
-- Tool calls show in the provider's colours: orange shades for Claude, green for Codex and blue for Antigravity.
+## Reference
 
-## Slash commands
+<details>
+<summary><strong>Slash commands</strong></summary>
 
-A prompt that starts with `/` is a command, not chat. Type `/` to open the command list. Type more letters to filter it. The most likely command is at the top. Use the Up and Down arrows to choose a command, then press Enter to run it. Tab completes the name. Esc closes the list.
-
-After `/agent`, `/account`, `/model` or `/effort` and a space, the list shows the choices with a short label. The label tells you which choice is the default. Type to filter the choices, choose one with the arrows, and press Enter to switch.
-
-If you type only `/` and press Enter, Hydra runs the last command you used. If the command name is not known, Hydra does not send the text. To send chat that starts with `/`, such as a path, put a space before it. You can also type `\` before a command name.
+Type `/` to open the command list, use `↑` / `↓` to pick, `Tab` to complete, and `Enter` to run. Press `Enter` on bare `/` to repeat your last command.
 
 | Command | Action |
 |---|---|
-| `/effort [level]` | Set reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `default`) or open the picker. |
-| `/model [name]` | Set the model (matches partial names or custom IDs) or open the picker. |
-| `/default [reset]` | Save the current agent, model and effort as defaults. `reset` restores Hydra's defaults for the current agent. |
-| `/models` | Refresh the live model list from installed CLIs. |
-| `/agent [name]` | Switch to `claude`, `codex` or `agy`, or open the picker. |
-| `/account [name]` | Switch to `auto`, `main` or a named profile, or open the picker. |
+| `/agent [name]` | Switch to `claude`, `codex`, or `agy`, or open the picker. |
+| `/account [name]` | Switch to `auto`, `main`, or a named profile, or open the picker. |
+| `/model [name]` | Set model (supports partial matches and custom IDs) or open the picker. |
+| `/effort [level]` | Set reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `default`). |
+| `/default [reset]` | Save current agent, model, and effort as defaults, or reset to built-in defaults. |
+| `/models` | Refresh live model lists from installed CLIs. |
+| `/resume [query]` | Pull synced chats and search all Hydra chats and native sessions. |
 | `/compact [agent]` | Fold the chat into the handover note and start a fresh low-token session. |
-| `/copy [code\|all\|prompt]` | Copy the last reply, last code block, full chat or current prompt. |
-| `/resume [words]` | Filter and open saved Hydra chats and native sessions. |
 | `/new` or `/clear` | Start a new empty chat. |
-| `/stop` | Stop the running agent. Unsent messages go back to the prompt box. |
-| `/status` | Show active target, context use, token cache hit rate and account loads. |
-| `/usage` or `/limits` | Show usage bars and reset times for every agent and account. Antigravity has no usage API, so Hydra reads its logs: an account shows as full from a limit hit until the reset. A ⚠ marks a window that will fill before it resets at the current rate. |
+| `/stop` | Stop the running agent and return unsent messages to the prompt box. |
+| `/status` | Show active target, context usage, cache hit rate, and account loads. |
+| `/usage` or `/limits` | Show usage bars, reset times, and fill-rate warnings across all accounts. |
 | `/diff` or `/git` | Show `git status` and `git diff --stat` inline without spending tokens. |
-| `/note [refresh]` | Show or rebuild the rolling handover note. |
-| `/tools` | Toggle collapsed vs full tool logs (also Ctrl+T). |
+| `/note [refresh]` | Inspect or rebuild the rolling handover note. |
+| `/tools` | Toggle collapsed vs expanded tool call logs (also `Ctrl+T`). |
+| `/copy [code\|all\|prompt]` | Copy the last reply, last code block, full chat, or current prompt. |
 | `/undo` | Remove the last exchange from the chat. |
-| `/mouse [on\|off]` | Toggle mouse capture vs raw terminal selection (also Alt+M). |
-| `/doctor` | Check installed CLIs, hooks, skills and accounts. |
-| `/help` | List all commands and keyboard shortcuts. |
-| `/exit` | Exit Hydra. `/quit` also works. |
+| `/mouse [on\|off]` | Toggle mouse capture vs raw terminal selection (also `Alt+M`). |
+| `/doctor` | Check installed CLIs, hooks, skills, accounts, and VS Code titles. |
+| `/help` | Show all commands and shortcuts. |
+| `/exit` or `/quit` | Exit Hydra and flush chat sync. |
 
-## Direct agent mode
+</details>
 
-`hydra claude`, `hydra codex` and `hydra agy` start the agent's own interactive screen inside Hydra's terminal host, with the Hydra bar on the bottom row. Press Ctrl+] there to open the switch menu.
+<details>
+<summary><strong>Keyboard shortcuts</strong></summary>
+
+| Key | Action |
+|---|---|
+| `Enter` | Send prompt or resume selected session |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` | Insert newline in prompt |
+| `Tab` | Autocomplete `/` command or `@file`, focus pickers, or cycle devices in `/resume` |
+| `←` / `→` (dropdown open) | Switch to adjacent picker dropdown |
+| `Ctrl+D` (in `/resume`) | Cycle date filter (`all` -> `today` -> `yesterday` -> `week` -> `month`) |
+| `Ctrl+Z` | Undo prompt edits |
+| `Ctrl+Y` | Copy last reply to clipboard |
+| `Ctrl+T` | Toggle expanded tool calls |
+| `Ctrl+O` | Inspect handover note |
+| `Ctrl+R` | Reset pickers to automatic |
+| `Alt+M` | Toggle mouse capture / raw terminal selection |
+| `Esc` | Close dropdown or search, or return home when idle |
+| `Ctrl+C` | Copy selection, or press twice within 3s to quit |
+
+</details>
+
+<details>
+<summary><strong>Direct CLI mode, accounts, and routes</strong></summary>
+
+Launch an agent's own interactive screen inside Hydra's terminal host (press `Ctrl+]` to open the switch menu):
 
 ```powershell
 hydra claude "fix the login bug" --account work --model opus --effort high
@@ -122,68 +180,44 @@ hydra codex
 hydra agy --account auto
 ```
 
-## Continue a chat on another machine
-
-Hydra saves each chat in `~/.hydra/chats` after every turn. To sync chats across machines through a private git repo, run this command on each machine:
+Manage isolated accounts and project bindings:
 
 ```powershell
-hydra chats init https://github.com/<you>/hydra-chats.git
-```
-
-Hydra pulls chats when it starts and pushes them after each turn and on exit. On the machine that ran a chat, the agent resumes its native session. On another machine, the agent starts a fresh session from the handover note, recent messages and git state.
-
-Hydra does not sync your code. Push your code before you switch machines. Keep the chat repo private because chats hold file paths and code.
-
-## Switch mid-task
-
-Ask the agent to switch, for example "switch to codex" or "use another account". The `hydra-switch` skill tells the agent to write `HANDOFF.md` and run one command:
-
-| Command | Result |
-|---|---|
-| `hydra switch codex` | Continue in another agent (`claude`, `codex`, `agy`). |
-| `hydra switch next` | Continue on the account of the same agent with the most usage left. |
-| `hydra switch fresh` | Continue in a new session on the same agent and account. |
-| `hydra switch writing` | Continue with the agent, model and effort of a route. |
-
-## Automatic handoffs (Claude Code)
-
-The hooks from `hydra hooks` add five things to Claude sessions:
-
-1. The status line shows model, folder, context use, account, 5-hour and weekly use, and route hints.
-2. At 70% context, Claude gets one prompt to write `HANDOFF.md` and run `hydra switch fresh`.
-3. At 90% account usage, Claude gets one prompt to write `HANDOFF.md` and run `hydra switch next`.
-4. A new session loads a `HANDOFF.md` that is under 72 hours old.
-5. A Windows notification appears when Claude waits for permission or input.
-
-For Codex and Antigravity interactive sessions, `hydra watch --threshold 70` writes `HANDOFF.md` when context passes the limit.
-
-## Accounts and routes
-
-```powershell
-hydra profile add claude work     # create an account
-hydra claude --account work       # start it once and log in
-hydra profile use claude work     # bind this folder and its subfolders
+hydra profile add claude work     # create a named profile
+hydra claude --account work       # start it once to log in
+hydra profile use claude work     # bind current folder and subfolders
 hydra accounts                    # show usage per account
-hydra models --refresh            # list all models and efforts
-hydra doctor                      # check setup
+hydra status                      # recent sessions across all agents
+hydra search "rust inference"     # search all histories from the shell
+hydra handoff --to codex --launch # hand the newest session to another agent
+hydra watch --threshold 70        # watch context for Codex and Antigravity
 ```
+
+Ask any agent mid-task to switch (`"switch to codex"` or `"use another account"`), or run `hydra switch codex|next|fresh|<route>`.
+
+Routes live in `~/.hydra/config.json`. Each route defines a `name`, a case-insensitive `match` regex, an optional `priority`, and target `agent`, `model`, and `effort`.
 
 Check each provider's terms before you use multiple personal subscriptions.
 
-Routes live in `~/.hydra/config.json`. Each route has a `name`, a case-insensitive `match` regular expression, an optional `priority`, and target `agent`, `model` and `effort`. When two routes match one prompt, the higher `priority` wins.
+</details>
 
-## Other commands
+<details>
+<summary><strong>Automatic updates and releasing</strong></summary>
 
-```powershell
-hydra status                          # recent sessions across all agents and accounts
-hydra search "rust inference"         # search all histories
-hydra handoff --to codex --launch     # hand the newest session to another agent
-hydra watch --threshold 70            # watch context for Codex and Antigravity
-hydra sync-skills --source C:\dev\Skills-repository
-```
+At startup, Hydra checks GitHub for the latest stable release (`vX.Y.Z` with `hydra.tar.gz`), installs newer versions into `~/.hydra/releases`, and launches the newest version automatically.
 
-## Tests
+- Run `hydra --version` to see the active version or `hydra --update` to check without opening a chat.
+- Set `HYDRA_UPDATE=off` during local development to run your checkout directly.
+- **Publish a new release:** Bump `version` in `package.json` and `package-lock.json`, then push to `main`. The [Release workflow](.github/workflows/release.yml) runs `npm test`, archives `hydra.tar.gz`, and publishes the GitHub Release automatically.
+
+</details>
+
+## Development
 
 ```powershell
 npm test
 ```
+
+## License
+
+MIT

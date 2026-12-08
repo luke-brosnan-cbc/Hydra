@@ -96,12 +96,12 @@ function Logo({ agent }) {
     return () => clearInterval(id);
   }, [t >= 20]);
   const palette = SPINNERS[agent]?.colors || GRADIENT;
-  return h(Box, null,
-    h(Box, { flexDirection: 'column' },
+  return h(Box, { flexShrink: 0 },
+    h(Box, { flexDirection: 'column', width: LOGO[0].length, flexShrink: 0 },
       LOGO.map((line, row) =>
-        h(Text, { key: row }, [...line].map((ch, col) =>
+        h(Text, { key: row, wrap: 'truncate' }, [...line].map((ch, col) =>
           h(Text, { key: col, color: palette[(col + row + t) % palette.length] }, ch))))),
-    agent && h(Box, { marginLeft: 2, alignItems: 'center' }, h(Text, { bold: true, color: AGENT_COLOR[agent] }, PROVIDER_MARK[agent])));
+    agent && h(Box, { marginLeft: 2, alignItems: 'center', flexShrink: 0 }, h(Text, { bold: true, color: AGENT_COLOR[agent], wrap: 'truncate' }, PROVIDER_MARK[agent])));
 }
 
 const THEME = AGENT_COLOR;
@@ -1512,14 +1512,18 @@ ${note}` : ran.length ? `${text}
   const terminalTitle = chatOn && chatName ? chatName : 'Hydra';
   useEffect(() => { setTerminalTitle?.(terminalTitle); }, [terminalTitle, setTerminalTitle]);
   const showHeaderLogo = (wantLogo = true) => wantLogo && spans[0][0] > LOGO[0].length + MARK_W + 5;
-  const header = (wantLogo = true) => h(Box, { justifyContent: 'space-between', width: panelW },
-    showHeaderLogo(wantLogo) ? h(Logo, { agent: conv.current.running?.agent || target.agent }) : h(Box),
-    h(Box, { flexDirection: 'column', alignItems: 'flex-end' },
-      chipBar,
-      h(Text, { dimColor: true }, route ? `set by route: ${route.name}` : Object.keys(override).length ? 'set by you' : last ? 'kept from this chat' : 'from ~/.hydra/config.json'),
-      chatOn && chatName
-        ? h(Text, { wrap: 'truncate' }, h(Text, { bold: true, color: AGENT_COLOR[target.agent] }, chatName), h(Text, { dimColor: true }, `  ·  ${path.basename(cwd) || cwd}`))
-        : h(Text, { dimColor: true, wrap: 'truncate-start' }, cwd.slice(-Math.max(20, panelW - 4)))));
+  const header = (wantLogo = true) => {
+    const withLogo = showHeaderLogo(wantLogo);
+    const rightMaxW = withLogo ? Math.max(20, panelW - LOGO[0].length - MARK_W - 4) : panelW;
+    return h(Box, { justifyContent: 'space-between', width: panelW },
+      withLogo ? h(Logo, { agent: conv.current.running?.agent || target.agent }) : h(Box),
+      h(Box, { flexDirection: 'column', alignItems: 'flex-end', flexShrink: 1, maxWidth: rightMaxW },
+        chipBar,
+        h(Text, { dimColor: true, wrap: 'truncate' }, route ? `set by route: ${route.name}` : Object.keys(override).length ? 'set by you' : last ? 'kept from this chat' : 'from ~/.hydra/config.json'),
+        chatOn && chatName
+          ? h(Text, { wrap: 'truncate' }, h(Text, { bold: true, color: AGENT_COLOR[target.agent] }, chatName), h(Text, { dimColor: true }, `  ·  ${path.basename(cwd) || cwd}`))
+          : h(Text, { dimColor: true, wrap: 'truncate-start' }, cwd.slice(-Math.max(20, rightMaxW - 2)))));
+  };
 
   const rowMap = new Map();
   const promptRowMap = new Map();
@@ -1648,7 +1652,10 @@ export async function runHome(props = {}) {
   const tty = process.stdout.isTTY;
   // Alt-screen + button-motion SGR mouse (wheel scroll, click dropdowns, drag-to-copy) + Kitty CSI-u & modifyOtherKeys for Shift/Alt+Enter.
   if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1002h\x1b[?1006h\x1b[>4;1m\x1b[>1u');
-  const setTerminalTitle = tty ? (title) => process.stdout.write(terminalTitleSequence(title)) : undefined;
+  const setTerminalTitle = tty ? (title) => {
+    try { process.title = title || 'Hydra'; } catch {}
+    process.stdout.write(terminalTitleSequence(title));
+  } : undefined;
   const app = render(h(Home, { setTerminalTitle, pullError, ...props, onDone: (r) => (result = r) }), { exitOnCtrlC: false });
   try {
     await app.waitUntilExit();

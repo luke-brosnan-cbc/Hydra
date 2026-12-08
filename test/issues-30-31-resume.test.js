@@ -165,3 +165,22 @@ test('pullChatsAsync self-heals a stuck rebase and fetches remote chats', async 
   assert.equal(err, null);
   assert.equal(listChats({ dir: laptop })[0]?.id, 'from-pc1');
 });
+
+test('#32 top-left HYDRA logo stays intact with a long working directory path', async () => {
+  const cfg = loadConfig(mkTmp());
+  const longCwd = 'C:\\Users\\example\\Documents\\very-long-workspace-name\\subproject\\deeply-nested-folder-that-used-to-crush-the-logo';
+  const ui = render(React.createElement(Home, { cfg, cwd: longCwd, sessions: [], noteWriter: async () => null }));
+  Object.defineProperty(ui.stdout, 'columns', { value: 120, configurable: true });
+  ui.stdout.emit('resize');
+  const tick = () => new Promise((r) => setTimeout(r, 50));
+  await tick();
+  for (const ch of '/new') { ui.stdin.write(ch); await tick(); }
+  ui.stdin.write('\r');
+  await tick();
+  const topLines = ui.lastFrame().split('\n').slice(0, 4).join('\n');
+  assert.match(topLines, /█ █ █ █ ██▄ ██▄ ▄▀▄/);
+  assert.match(topLines, /█▀█ ▀█▀ █ █ █▀▄ █▀█/);
+  assert.match(topLines, /▀ ▀ {2}▀ {2}▀▀ {2}▀ ▀ ▀ ▀/);
+  ui.unmount();
+});
+

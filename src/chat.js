@@ -383,6 +383,18 @@ export function doctorReport({ cfg = loadConfig(), home = os.homedir() } = {}) {
   }
   const hasSkill = fs.existsSync(path.join(home, '.agents', 'skills', 'hydra-switch', 'SKILL.md')) || fs.existsSync(path.join(home, '.claude', 'skills', 'hydra-switch', 'SKILL.md'));
   lines.push(`${hasSkill ? '✓' : '!'} Hydra skills: ${hasSkill ? 'synced' : 'missing (run `hydra sync-skills`)'}`);
+  const vsCodeSettings = process.platform === 'win32'
+    ? path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Code', 'User', 'settings.json')
+    : process.platform === 'darwin'
+      ? path.join(home, 'Library', 'Application Support', 'Code', 'User', 'settings.json')
+      : path.join(home, '.config', 'Code', 'User', 'settings.json');
+  if (fs.existsSync(vsCodeSettings)) {
+    try {
+      const vs = JSON.parse(fs.readFileSync(vsCodeSettings, 'utf8'));
+      const ok = String(vs['terminal.integrated.tabs.title'] || '').includes('${sequence}');
+      lines.push(`${ok ? '✓' : '!'} VS Code terminal titles: ${ok ? 'configured (${sequence})' : 'showing "node" — add "terminal.integrated.tabs.title": "${sequence}" to VS Code settings.json'}`);
+    } catch {}
+  }
   return lines.join('\n');
 }
 
