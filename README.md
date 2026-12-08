@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/luke-brosnan-cbc/Hydra/releases/latest">
-    <img src="https://img.shields.io/badge/version-0.1.5-2dd4bf?style=flat-square" alt="Version 0.1.5" />
+    <img src="https://img.shields.io/badge/version-0.1.6-2dd4bf?style=flat-square" alt="Version 0.1.6" />
   </a>
   <img src="https://img.shields.io/badge/node-%3E%3D20-38bdf8?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 20+" />
   <img src="https://img.shields.io/badge/Claude_Code-d97757?style=flat-square" alt="Claude Code" />
@@ -29,8 +29,9 @@ Most developers switch between Claude, Codex, and Gemini throughout the day. Eac
 | **One chat, three engines** | Switch between Claude Code, Codex, and Antigravity mid-conversation without losing context. |
 | **Automatic failover** | When an account hits its rate limit mid-reply, Hydra moves the prompt to the next account or agent automatically. |
 | **Lower token spend** | Hydra turns off auto-compaction and hands off to a fresh window before context bloats past 70%. |
+| **Cross-agent `/rewind` & `/fork`** | Snapshots the full git working tree (including shell edits) before every turn with zero commits. Rewind code + chat or fork to another agent from any turn. |
+| **Session + diff teleport** | Syncs chats and portable uncommitted patches through your private git repo. Resume on another PC and run `/apply` to restore uncommitted work. |
 | **Smart `/resume`** | Search across chat titles, handover notes, and full message content, then filter by device (`Tab`) or date (`Ctrl+D`). |
-| **Cross-machine sync** | Sync chats through a private git repo. Start a task on your desktop at night and continue on your laptop in the morning. |
 | **Clean terminal UX** | Styled Markdown, Unicode LaTeX math, collapsible tool bursts, click-to-switch pickers, drag-to-copy, and live VS Code tab titles. |
 
 ```mermaid
@@ -104,7 +105,15 @@ hydra chats init https://github.com/<you>/hydra-chats.git
 - Start typing in `/resume` to search across titles, AI names, handover notes, and message bodies. Use inline tokens like `@pc1`, `date:yesterday`, `date:2026-12-07`, or `agent:codex`, or press `Tab` to cycle devices and `Ctrl+D` to cycle date windows.
 - A preview line (`↳`) shows the matching excerpt from inside the conversation so you can pinpoint the right chat before opening it.
 
-> Keep your chat sync repo private because saved chats contain file paths and code snippets. Hydra does not sync your code. Push your git branch before you switch machines.
+> Keep your chat sync repo private because saved chats and uncommitted patches contain file paths and code. Hydra saves a portable patch (tracked diff plus small untracked text files) when your working tree is dirty. When you resume on another machine, run `/apply` to restore those edits without creating WIP commits.
+
+### Universal checkpoints (`/rewind` and `/fork`)
+
+Before every turn, Hydra snapshots your working tree into a git tree object using a temporary index file. It creates zero commits and leaves `git status` clean. Unlike agent-native undo, it captures shell edits and untracked files across Claude, Codex, and Antigravity.
+
+- Run `/rewind` to list checkpoints in the current chat.
+- Run `/rewind 2` to restore both files and chat to turn 2 (or `/rewind 2 chat` / `/rewind 2 code`). Hydra saves a backup tree hash before it rewrites any file.
+- Run `/fork codex` (or `/fork codex 2`) to branch the chat into a new chat ID on another agent and leave the original chat intact.
 
 ### In-chat experience
 
@@ -141,6 +150,9 @@ Type `/` to open the command list, use `↑` / `↓` to pick, `Tab` to complete,
 | `/tools` | Toggle collapsed vs expanded tool call logs (also `Ctrl+T`). |
 | `/copy [code\|all\|prompt]` | Copy the last reply, last code block, full chat, or current prompt. |
 | `/undo` | Remove the last exchange from the chat. |
+| `/rewind [turn] [chat\|code]` | List checkpoints or restore files and chat to an earlier turn (works across all agents). |
+| `/fork [agent] [turn]` | Branch into a new chat ID, optionally switching agent or rewinding to a checkpoint. |
+| `/apply` | Apply uncommitted diff and untracked text files synced from another machine. |
 | `/mouse [on\|off]` | Toggle mouse capture vs raw terminal selection (also `Alt+M`). |
 | `/doctor` | Check installed CLIs, hooks, skills, accounts, and VS Code titles. |
 | `/help` | Show all commands and shortcuts. |

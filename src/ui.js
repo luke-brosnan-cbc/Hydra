@@ -9,7 +9,7 @@ import { resolveSwitch, HANDOFF_PROMPT } from './launch.js';
 import { resolveTarget, matchRoute } from './route.js';
 import { pickAccount, readUsage, forecast } from './usage.js';
 import { listSessions, chatTitle } from './adapters.js';
-import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pullChatsAsync, pushChats, codeWarning, readNames, writeName, needsName, nameKey, formatChatDate, searchSessions } from './chats.js';
+import { chatsDir, saveChat, listChats, newChatId, resumeNotes, pullChats, pullChatsAsync, pushChats, codeWarning, readNames, writeName, needsName, nameKey, formatChatDate, searchSessions, captureCheckpoint, restoreCheckpoint, applyPatch } from './chats.js';
 import { EMBLEM, EMBLEM_SMALL } from './emblem.js';
 import {
   AGENT_COLOR,
@@ -443,7 +443,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const [scroll, setScroll] = useState(0);
   const [spinTick, setSpinTick] = useState(0);
 
-  const conv = useRef({ id: null, entries: [], session: null, last: null, running: null, steer: [], fresh: false, turn: null, status: '', startedAt: 0, toolCount: 0, tokens: { input: 0, cached: 0, output: 0 }, note: '', noteUpTo: 0 });
+  const conv = useRef({ id: null, entries: [], session: null, last: null, running: null, steer: [], fresh: false, turn: null, status: '', startedAt: 0, toolCount: 0, tokens: { input: 0, cached: 0, output: 0 }, note: '', noteUpTo: 0, checkpoints: [], remotePatch: null });
   const histRef = useRef({ idx: -1, draft: '' });
   const dragRef = useRef(null);
   const screenMapRef = useRef({ rows: new Map(), promptRows: new Map(), promptCopy: new Map() });
@@ -633,7 +633,17 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
     if (retry && t.agent !== base.agent) setOverride({ agent: t.agent }); // later messages stay with the agent that took over
     const sameAgent = c.session && c.last && !c.fresh && c.last.agent === t.agent && (c.last.model || null) === (t.model || null);
     const same = Boolean(sameAgent && (c.last.account === t.account || moveSession(t.agent, c.session, c.last.account, t.account, { cfg })));
-    if (!retry) c.userAt = c.entries.length;
+    if (!retry) {
+      c.userAt = c.entries.length;
+      const cp = captureCheckpoint(cwd);
+      (c.checkpoints ||= []).push({
+        turn: c.checkpoints.length + 1,
+        entryIndex: c.userAt,
+        prompt: text.split('\n')[0].slice(0, 60),
+        tree: cp?.tree || null,
+        at: cp?.at || new Date().toISOString(),
+      });
+    }
     const prior = c.entries.slice(0, c.userAt);
     const ran = retry ? c.entries.slice(c.userAt + 1).filter((e) => e.kind === 'tool') : [];
     const ask = note ? `${text}
@@ -789,6 +799,8 @@ ${note}` : ran.length ? `${text}
       tokens: { input: 0, cached: 0, output: 0 },
       note: saved?.note || '',
       noteUpTo: saved?.noteUpTo || 0,
+      checkpoints: Array.isArray(saved?.checkpoints) ? [...saved.checkpoints] : [],
+      remotePatch: saved && saved.machine !== os.hostname() && saved.patch ? saved.patch : null,
     };
     setChatOn(true);
     setScroll(0);
@@ -962,6 +974,80 @@ ${note}` : ran.length ? `${text}
       c.turn.stop();
       c.entries.push({ kind: 'notice', text: 'stopped. Send a message to carry on from here.' });
       return rerender();
+    }
+    if (cmd === '/rewind') {
+      const cps = c.checkpoints || [];
+      if (!cps.length) return flash('No checkpoints in this chat yet.');
+      const parts = arg.trim().split(/\s+/).filter(Boolean);
+      if (!parts.length) {
+        const rows = cps.map((cp) => `- **#${cp.turn}** ${cp.tree ? `\`${cp.tree.slice(0, 7)}\` (code + chat)` : '(chat only)'} · "${cp.prompt}"`);
+        return addNotice(`### Checkpoints\n${rows.join('\n')}\n\nRun \`/rewind <n>\` (code + chat), \`/rewind <n> chat\`, or \`/rewind <n> code\`.`);
+      }
+      const mode = parts[1]?.toLowerCase() || 'both';
+      const idx = parts[0].toLowerCase() === 'last' ? cps.length - 1 : Number(parts[0]) - 1;
+      const cp = Number.isInteger(idx) ? cps[idx] : null;
+      if (!cp) return flash(`Checkpoint #${parts[0]} not found (1..${cps.length}).`);
+      let codeMsg = '';
+      if (mode !== 'chat') {
+        if (!cp.tree) {
+          if (mode === 'code') return flash(`Checkpoint #${cp.turn} has no git snapshot.`);
+        } else {
+          const res = restoreCheckpoint(cwd, cp.tree);
+          if (!res.ok) return flash(`Rewind failed: ${res.error}`);
+          codeMsg = ` · files restored to ${cp.tree.slice(0, 7)}${res.removed ? ` (${res.removed} new file${res.removed === 1 ? '' : 's'} removed)` : ''}${res.backupTree ? ` · backup ${res.backupTree.slice(0, 7)}` : ''}`;
+        }
+      }
+      if (mode !== 'code') {
+        c.entries.splice(cp.entryIndex);
+        c.checkpoints = cps.slice(0, idx);
+        c.session = null;
+        c.fresh = true;
+        c.note = '';
+        c.noteUpTo = 0;
+        setPrompt(cp.prompt);
+      }
+      save();
+      addNotice(`Rewound to checkpoint #${cp.turn} (${mode})${codeMsg}.`);
+      return flash(`Rewound to #${cp.turn}`);
+    }
+    if (cmd === '/fork') {
+      const parts = arg.trim().split(/\s+/).filter(Boolean);
+      const ag = parts.find((p) => AGENTS.includes(p.toLowerCase()))?.toLowerCase();
+      const numTok = parts.find((p) => /^\d+$/.test(p));
+      let entries = [...c.entries];
+      let cps = [...(c.checkpoints || [])];
+      let note = c.note;
+      let noteUpTo = c.noteUpTo;
+      let codeNote = '';
+      if (numTok) {
+        const idx = Number(numTok) - 1;
+        const cp = cps[idx];
+        if (!cp) return flash(`Checkpoint #${numTok} not found (1..${cps.length}).`);
+        entries = c.entries.slice(0, cp.entryIndex);
+        cps = cps.slice(0, idx);
+        note = '';
+        noteUpTo = 0;
+        if (cp.tree) {
+          const res = restoreCheckpoint(cwd, cp.tree);
+          if (!res.ok) return flash(`Fork rewind failed: ${res.error}`);
+          codeNote = ` (repo restored to ${cp.tree.slice(0, 7)})`;
+        }
+      }
+      if (ag) setOverride((o) => ({ ...o, agent: ag, model: undefined, effort: undefined }));
+      openChat(entries, null, null, { id: newChatId(), note, noteUpTo, checkpoints: cps });
+      conv.current.fresh = true;
+      save();
+      addNotice(`Forked into a new chat${ag ? ` on ${ag}` : ''}${numTok ? ` from checkpoint #${numTok}` : ''}${codeNote}. Original chat is untouched.`);
+      return flash(`Forked chat${ag ? ` -> ${ag}` : ''}`);
+    }
+    if (cmd === '/apply') {
+      if (!c.remotePatch) return flash('No remote uncommitted patch on this chat.');
+      const res = applyPatch(cwd, c.remotePatch);
+      if (!res.ok) return flash(res.error);
+      c.remotePatch = null;
+      const bits = [res.appliedDiff && 'tracked diff applied', res.written.length && `${res.written.length} untracked file(s) written`, res.skipped.length && `${res.skipped.length} existing file(s) skipped`].filter(Boolean);
+      addNotice(`Applied remote patch: ${bits.join(' · ')}.`);
+      return flash('Applied remote uncommitted changes');
     }
     if (cmd === '/usage') return addNotice(usageReport(cfg));
     if (cmd === '/doctor') return addNotice(`### Hydra doctor\n\`\`\`\n${doctorReport({ cfg })}\n\`\`\``);
@@ -1604,7 +1690,7 @@ ${note}` : ran.length ? `${text}
     syncing && 'syncing…',
   ].filter(Boolean).join(' · ');
   const previewText = activeRow && (activeRow.snippet
-    || (searching && [activeRow.machine || localHost, activeRow.cwd, activeRow.note?.split('\n')[0]].filter(Boolean).join(' · ')));
+    || (searching && [activeRow.machine || localHost, activeRow.cwd, activeRow.chat?.patch && activeRow.machine !== localHost ? 'has uncommitted patch (/apply)' : '', activeRow.note?.split('\n')[0]].filter(Boolean).join(' · ')));
 
   const panel = h(Box, { flexDirection: 'column', width: panelW },
     header(!emblem),

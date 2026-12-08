@@ -841,12 +841,12 @@ test('usage forecast: when a window fills at its average rate, and auto skips an
 });
 
 test('a prompt starting with / is a command: arrows choose, Enter runs, bare / reruns the last one', async () => {
-  const { matchSlashSuggestions } = await import('../src/format.js');
+  const { matchSlashSuggestions, SLASH_COMMANDS } = await import('../src/format.js');
   assert.equal(matchSlashSuggestions('/', ['/usage', '/diff'])[0].cmd, '/usage');
   assert.equal(matchSlashSuggestions('/', ['/usage', '/diff'])[1].cmd, '/diff');
   assert.equal(matchSlashSuggestions('/lim')[0].cmd, '/usage');
   assert.equal(matchSlashSuggestions('/n', ['/note'])[0].cmd, '/note');
-  assert.equal(matchSlashSuggestions('/', []).length, 21);
+  assert.equal(matchSlashSuggestions('/', []).length, SLASH_COMMANDS.length);
 
   const hydraHome = mkTmp();
   const cfg = loadConfig(hydraHome);

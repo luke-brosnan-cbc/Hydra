@@ -11,6 +11,110 @@ import { chatTitle } from './adapters.js';
 
 export const chatsDir = (hydraHome = getHydraHome()) => path.join(hydraHome, 'chats');
 const git = (cwd, ...args) => spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, timeout: 20_000 });
+const gitEnv = (cwd, env, args, extra = {}) => spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, timeout: 10_000, env: { ...process.env, ...env }, ...extra });
+
+// Snapshot the full working tree (including shell edits and untracked non-ignored files) as a git tree object.
+// Uses a temporary GIT_INDEX_FILE so the repo's real index, status, and commit history stay untouched.
+export function captureCheckpoint(cwd) {
+  const top = git(cwd, 'rev-parse', '--show-toplevel');
+  if (top.status !== 0) return null;
+  const root = top.stdout.trim();
+  const tmpIdx = path.join(os.tmpdir(), `hydra-idx-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  try {
+    const head = git(root, 'rev-parse', '--verify', 'HEAD');
+    if (head.status === 0) gitEnv(root, { GIT_INDEX_FILE: tmpIdx }, ['read-tree', 'HEAD']);
+    const add = gitEnv(root, { GIT_INDEX_FILE: tmpIdx }, ['add', '-A']);
+    if (add.status !== 0) return null;
+    const tree = gitEnv(root, { GIT_INDEX_FILE: tmpIdx }, ['write-tree']);
+    if (tree.status !== 0) return null;
+    return { tree: tree.stdout.trim(), head: head.status === 0 ? head.stdout.trim() : '', at: new Date().toISOString() };
+  } finally {
+    try { fs.rmSync(tmpIdx, { force: true }); } catch {}
+  }
+}
+
+// Restore working tree files to a previously captured git tree object. Saves a backup tree of current state first.
+export function restoreCheckpoint(cwd, tree) {
+  if (!/^[0-9a-f]{40}$/i.test(tree || '')) return { ok: false, error: 'Invalid checkpoint tree hash.' };
+  const top = git(cwd, 'rev-parse', '--show-toplevel');
+  if (top.status !== 0) return { ok: false, error: 'Not inside a git repository.' };
+  const root = top.stdout.trim();
+  if (git(root, 'cat-file', '-t', tree).stdout.trim() !== 'tree') return { ok: false, error: `Checkpoint ${tree.slice(0, 7)} is no longer in git objects.` };
+  const backup = captureCheckpoint(root);
+  const tmpIdx = path.join(os.tmpdir(), `hydra-rst-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  try {
+    const rt = gitEnv(root, { GIT_INDEX_FILE: tmpIdx }, ['read-tree', tree]);
+    if (rt.status !== 0) return { ok: false, error: rt.stderr.trim() || 'git read-tree failed' };
+    const want = new Set(gitEnv(root, { GIT_INDEX_FILE: tmpIdx }, ['ls-files']).stdout.split(/\r?\n/).filter(Boolean));
+    const have = git(root, 'ls-files', '--cached', '--others', '--exclude-standard').stdout.split(/\r?\n/).filter(Boolean);
+    const co = gitEnv(root, { GIT_INDEX_FILE: tmpIdx }, ['checkout-index', '-a', '-f']);
+    if (co.status !== 0) return { ok: false, error: co.stderr.trim() || 'git checkout-index failed' };
+    let removed = 0;
+    for (const rel of have) {
+      if (!want.has(rel)) {
+        try { fs.rmSync(path.join(root, rel), { force: true }); removed++; } catch {}
+      }
+    }
+    return { ok: true, backupTree: backup?.tree || null, removed };
+  } finally {
+    try { fs.rmSync(tmpIdx, { force: true }); } catch {}
+  }
+}
+
+// Capture uncommitted changes (tracked diff + small untracked text files) so another machine can apply them with /apply.
+// shortcut: capped at 256 KB total and skips binary files so the private chat-sync repo stays small.
+export function capturePatch(cwd, { maxBytes = 256 * 1024 } = {}) {
+  const top = git(cwd, 'rev-parse', '--show-toplevel');
+  if (top.status !== 0) return null;
+  const root = top.stdout.trim();
+  if (!git(root, 'status', '--porcelain').stdout.trim()) return null;
+  const hasHead = git(root, 'rev-parse', '--verify', 'HEAD').status === 0;
+  const diffRes = hasHead ? git(root, 'diff', 'HEAD', '--binary') : git(root, 'diff', '--cached', '--binary');
+  let diff = diffRes.status === 0 ? diffRes.stdout : '';
+  let bytes = Buffer.byteLength(diff, 'utf8');
+  let truncated = false;
+  if (bytes > maxBytes) { diff = ''; bytes = 0; truncated = true; }
+  const untracked = [];
+  const rawUntracked = git(root, 'ls-files', '--others', '--exclude-standard').stdout.split(/\r?\n/).filter(Boolean);
+  for (const rel of rawUntracked) {
+    try {
+      const full = path.join(root, rel);
+      const st = fs.statSync(full);
+      if (!st.isFile() || st.size > 64 * 1024 || bytes + st.size > maxBytes) { truncated = true; continue; }
+      const buf = fs.readFileSync(full);
+      if (buf.includes(0)) continue; // skip binary untracked files
+      untracked.push({ path: rel, content: buf.toString('utf8') });
+      bytes += buf.length;
+    } catch {}
+  }
+  if (!diff && !untracked.length) return null;
+  return { diff, untracked, truncated, bytes };
+}
+
+// Safely apply a portable patch captured on another machine. Checks before touching tracked files and never overwrites existing untracked files.
+export function applyPatch(cwd, patch) {
+  if (!patch || (!patch.diff && !patch.untracked?.length)) return { ok: false, error: 'No saved uncommitted patch to apply.' };
+  const top = git(cwd, 'rev-parse', '--show-toplevel');
+  if (top.status !== 0) return { ok: false, error: 'Not inside a git repository.' };
+  const root = top.stdout.trim();
+  if (patch.diff) {
+    const chk = gitEnv(root, {}, ['apply', '--check', '--whitespace=nowarn'], { input: patch.diff });
+    if (chk.status !== 0) return { ok: false, error: `Patch does not apply cleanly: ${(chk.stderr || '').trim().split('\n')[0] || 'conflict'}` };
+    const ap = gitEnv(root, {}, ['apply', '--whitespace=nowarn'], { input: patch.diff });
+    if (ap.status !== 0) return { ok: false, error: (ap.stderr || '').trim() || 'git apply failed' };
+  }
+  const written = [];
+  const skipped = [];
+  for (const f of patch.untracked || []) {
+    const dest = path.resolve(root, f.path);
+    if (!dest.startsWith(path.resolve(root) + path.sep)) { skipped.push(f.path); continue; }
+    if (fs.existsSync(dest)) { skipped.push(f.path); continue; }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, f.content, 'utf8');
+    written.push(f.path);
+  }
+  return { ok: true, appliedDiff: Boolean(patch.diff), written, skipped };
+}
 
 // Where the code stands, so the other machine can tell if it has the same code.
 export function codeState(cwd) {
@@ -32,8 +136,12 @@ export function saveChat(conv, { cwd, dir = chatsDir() }) {
   if (!conv.id || !conv.entries.some((e) => e.kind === 'user')) return null;
   fs.mkdirSync(dir, { recursive: true });
   const title = conv.entries.find((e) => e.kind === 'user').text.split('\n')[0].slice(0, 80);
+  const state = codeState(cwd);
+  const patch = state.dirty ? capturePatch(cwd) : null;
   const chat = {
-    id: conv.id, title, updatedAt: new Date().toISOString(), machine: os.hostname(), cwd, ...codeState(cwd),
+    id: conv.id, title, updatedAt: new Date().toISOString(), machine: os.hostname(), cwd, ...state,
+    ...(patch ? { patch } : {}),
+    ...(conv.checkpoints?.length ? { checkpoints: conv.checkpoints.slice(-50) } : {}),
     last: conv.last, session: conv.session, note: conv.note, noteUpTo: conv.noteUpTo,
     entries: conv.entries,
   };
@@ -60,7 +168,11 @@ export function resumeNotes(chat, cwd) {
   const notes = [];
   if (chat.remote && here.remote !== chat.remote) notes.push(`This chat worked in ${chat.cwd} (${chat.remote}). Hydra here is in ${cwd}. Open Hydra in that project to work on the same code.`);
   else if (chat.head && here.head && here.head !== chat.head) notes.push(`The code here is at ${here.head.slice(0, 7)}. The chat left it at ${chat.head.slice(0, 7)} on ${chat.branch || 'a detached HEAD'}. Pull or check out that commit first.`);
-  if (chat.dirty && chat.machine !== os.hostname()) notes.push(`${chat.machine} had uncommitted changes when the chat stopped. They are not here unless you pushed them.`);
+  if (chat.dirty && chat.machine !== os.hostname()) {
+    notes.push(chat.patch
+      ? `${chat.machine} had uncommitted changes (saved as a portable patch). Run /apply to restore them here.`
+      : `${chat.machine} had uncommitted changes when the chat stopped. They are not here unless you pushed them.`);
+  }
   return notes;
 }
 
