@@ -46,8 +46,8 @@ test('#26 #25 in the UI: "/agent " then Enter switches agent, and the picker say
   cfg.routes = [];
   const ui = render(React.createElement(Home, { cfg, cwd: process.cwd(), sessions: [], noteWriter: async () => null, nameWriter: null }));
   await tick();
-  for (const ch of '/agent ') ui.stdin.write(ch);
   await tick();
+  for (const ch of '/agent ') { ui.stdin.write(ch); await tick(); }
   assert.match(ui.lastFrame(), /\/agent codex\s+gpt-6\.2-sol · medium/);
   ui.stdin.write('\x1b[B'); // down to codex
   await tick();
