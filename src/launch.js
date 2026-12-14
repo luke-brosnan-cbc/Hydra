@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AGENTS, getHydraHome, loadConfig, accountEnv, listAccounts, spawnAgent } from './profiles.js';
 import { resolveTarget } from './route.js';
-import { readUsage, loadOf } from './usage.js';
+import { readUsage, rankAccounts } from './usage.js';
 import { listSessions } from './adapters.js';
 import { writeHandoff } from './handoff.js';
 import { hostAgent, MENU } from './host.js';
@@ -72,8 +72,8 @@ export function resolveSwitch(req, current, { cfg = loadConfig(), cwd = process.
   let account = req.account;
   if (account === 'next') {
     const others = listAccounts(agent, cfg).filter((a) => !(sameAgent && a === current.account));
-    const load = (a) => loadOf((usageOf || ((x) => readUsage(agent, x, { cfg })))(a));
-    account = others.sort((a, b) => load(a) - load(b))[0] || current.account;
+    const read = usageOf || ((x) => readUsage(agent, x, { cfg }));
+    account = rankAccounts(others, read)[0]?.account || current.account;
   }
   if (!account) account = sameAgent ? current.account : resolveTarget({ cwd, cfg, override: { agent } }).account;
   return {

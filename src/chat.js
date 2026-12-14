@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { AGENTS, accountEnv, getHydraHome, loadConfig, listAccounts } from './profiles.js';
 import { accountRoots, parseCodexSession } from './adapters.js';
 import { claudeLaunchSettings } from './launch.js';
-import { recordClaudeUsage, readUsage, effectiveLoad, pickAccount } from './usage.js';
+import { recordClaudeUsage, readUsage, effectiveLoad, pickAccount, rankAccounts } from './usage.js';
 
 // Hydra's own chat: each message runs the agent headless (no screen of its own) and streams events back.
 // Tool approvals cannot be asked in this mode, so each agent runs in its automatic mode.
@@ -237,7 +237,11 @@ export function runTurn(target, { prompt, resume, cwd, cfg = loadConfig(), hydra
 function recordUsage(account, info, hydraHome) {
   const w = info?.unifiedWindows || {};
   const pick = (k) => w[k] && { used_percentage: (w[k].utilization ?? 0) * 100, resets_at: w[k].resetsAt };
-  recordClaudeUsage(account, { five_hour: pick('five_hour'), seven_day: pick('seven_day') }, { hydraHome });
+  const limits = { five_hour: pick('five_hour'), seven_day: pick('seven_day') };
+  if (!limits.five_hour && !limits.seven_day && info?.rateLimitType && info.utilization != null) {
+    limits[info.rateLimitType] = { used_percentage: info.utilization * 100, resets_at: info.resetsAt ?? 0 };
+  }
+  recordClaudeUsage(account, limits, { hydraHome });
 }
 
 // Transcript entries as plain text for another model. Collapses repeated consecutive tool calls to save tokens.
@@ -419,7 +423,7 @@ export function handoffPrompt({ entries, note = '', noteUpTo = 0 }, prompt, { cw
 // Fallback when the agent does not report its window. Codex usually does (see codexContext).
 export const contextWindow = (target, tokens) =>
   target.agent === 'claude' ? (/\[1m\]/.test(target.model || '') || tokens > 200_000 ? 1_000_000 : 200_000)
-  : target.agent === 'codex' ? 272_000
+  : target.agent === 'codex' ? (/gpt-6\.3/.test(target.model || '') ? 1_050_000 : 272_000)
   : 1_000_000;
 
 // { context, window } from a Codex session's transcript, or null if it cannot be found.
@@ -482,9 +486,10 @@ export function moveSession(agent, id, from, to, { cfg = loadConfig(), home } = 
 // `full` holds accounts that just failed on a limit: { 'claude/work': epoch ms }.
 export function nextTarget(t, { last = null, auto = true, agentPinned = false, full = {}, cfg = loadConfig(), ceiling = 90, usageOf = (agent, a) => readUsage(agent, a, { cfg }), now = Date.now() } = {}) {
   if (!auto) return t;
-  const load = (agent, a) => (now - (full[`${agent}/${a}`] || 0) < 30 * 60_000 ? 100 : effectiveLoad(usageOf(agent, a), ceiling));
-  const best = (agent) => listAccounts(agent, cfg).map((a) => [a, load(agent, a)]).filter(([, l]) => l < ceiling).sort((x, y) => x[1] - y[1])[0]?.[0];
-  if (last?.agent === t.agent && load(t.agent, last.account) < ceiling) return { ...t, account: last.account };
+  const nowSec = now / 1000;
+  const usageFor = (agent, a) => (now - (full[`${agent}/${a}`] || 0) < 30 * 60_000 ? { windows: [{ label: 'limit', usedPct: 100, resetsAt: 0 }] } : usageOf(agent, a));
+  const best = (agent) => rankAccounts(listAccounts(agent, cfg), (a) => usageFor(agent, a), { ceiling, now: nowSec }).find((r) => !r.full)?.account;
+  if (last?.agent === t.agent && effectiveLoad(usageFor(t.agent, last.account), ceiling, nowSec) < ceiling) return { ...t, account: last.account };
   const account = best(t.agent);
   if (account) return { ...t, account };
   if (agentPinned) return t;

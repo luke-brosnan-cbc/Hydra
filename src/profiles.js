@@ -20,6 +20,7 @@ export const MODEL_LABELS = {
     'claude-haiku-4-5': 'Claude Haiku 4.5',
   },
   codex: {
+    'gpt-6.3-astra': 'GPT-6.3-Astra (flagship reasoning & coding)',
     'gpt-6.2-sol': 'GPT-6.2-Sol (default fast coding)',
     'gpt-6.2-astra': 'GPT-6.2-Astra (deep reasoning)',
     'gpt-6.1-terra': 'GPT-6.1 Terra',
@@ -69,7 +70,7 @@ const DEFAULT_CONFIG = {
     codex: {
       model: 'gpt-6.2-sol',
       effort: 'medium',
-      models: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
+      models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
       efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
     },
     agy: {

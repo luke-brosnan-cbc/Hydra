@@ -36,6 +36,12 @@ import {
   parseSlashCommand,
   matchSlashSuggestions,
   completeAtFile,
+  resolveLink,
+  openLink,
+  linkAtColumn,
+  isLargePaste,
+  pasteToken,
+  expandPastes,
 } from './format.js';
 
 export { wrapText, isNewline, isNewlineKey, editPrompt, copyToClipboard as copyText };
@@ -206,7 +212,7 @@ export function chatLines(entries, width, { verboseTools = false } = {}) {
     if (e.agent) agentNow = e.agent;
     if (e.kind === 'user') {
       if (out.length) out.push({ text: '', runs: [{ text: '' }] });
-      wrapPlain(e.text, { bold: true, color: '#f8fafc', bg: '#334155' }, '❯ ', '  ');
+      wrapPlain(e.display || e.text, { bold: true, color: '#f8fafc', bg: '#334155' }, '❯ ', '  ');
     } else if (e.kind === 'turn') {
       wrapPlain(`── ${e.text}${e.model ? ` · ✓ ${e.model}` : ''}`, { color: AGENT_COLOR[e.agent], dim: true }); // e.model: the model the agent says it runs
     } else if (e.kind === 'text') {
@@ -242,7 +248,7 @@ export function chatLines(entries, width, { verboseTools = false } = {}) {
   return out;
 }
 
-function renderStyledLine(line, selSpan = null) {
+function renderStyledLine(line, selSpan = null, cwd = process.cwd()) {
   if (selSpan) {
     const [a, b] = selSpan;
     const text = line.text || '';
@@ -258,7 +264,10 @@ function renderStyledLine(line, selSpan = null) {
   if (!line.runs?.length) return h(Text, { bold: line.bold, color: line.color, dimColor: line.dim, backgroundColor: line.bg, wrap: 'truncate' }, line.text || ' ');
   if (line.runs.length === 1 && !line.runs[0].text) return h(Text, null, ' ');
   return h(Text, { wrap: 'truncate' },
-    line.runs.map((r, idx) => h(Text, { key: idx, bold: r.bold, italic: r.italic, underline: r.underline, color: r.color, dimColor: r.dim, backgroundColor: r.bg }, r.text)));
+    line.runs.map((r, idx) => {
+      const label = r.href ? `\x1b]8;;${resolveLink(r.href, cwd).url}\x07${r.text}\x1b]8;;\x07` : r.text;
+      return h(Text, { key: idx, bold: r.bold, italic: r.italic, underline: r.underline, color: r.color, dimColor: r.dim, backgroundColor: r.bg }, label);
+    }));
 }
 
 // Selected text from screen rows. Skips borders and box rules, and rejoins lines that only wrapped on screen.
@@ -446,7 +455,10 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   const conv = useRef({ id: null, entries: [], session: null, last: null, running: null, steer: [], fresh: false, turn: null, status: '', startedAt: 0, toolCount: 0, tokens: { input: 0, cached: 0, output: 0 }, note: '', noteUpTo: 0, checkpoints: [], remotePatch: null });
   const histRef = useRef({ idx: -1, draft: '' });
   const dragRef = useRef(null);
-  const screenMapRef = useRef({ rows: new Map(), promptRows: new Map(), promptCopy: new Map() });
+  const screenMapRef = useRef({ rows: new Map(), promptRows: new Map(), promptCopy: new Map(), scrollbar: null });
+  const pastesRef = useRef(new Map());
+  const pasteSeq = useRef(0);
+  const pasteBufRef = useRef(null);
   const toastTimer = useRef(null);
   const rerender = () => bump((n) => n + 1);
   const full = useRef({});
@@ -614,16 +626,16 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
   };
 
   const autoAccount = (t) => override.account === undefined && !findBoundProfile(cfg, t.agent, cwd) && cfg.defaults.account === 'auto';
-  const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined, note = '' } = {}) => {
+  const send = (text, base = target, { retry = 0, auto = autoAccount(base), agentPinned = override.agent !== undefined, note = '', display = null } = {}) => {
     const c = conv.current;
     if (c.turn) {
       // Sent while an agent is working: it reaches the agent as soon as its current tool call finishes.
       (c.steer ||= []).push({ text, base, auto, agentPinned });
-      c.entries.push({ kind: 'notice', text: `↳ adding after the current step: ${text}` });
+      c.entries.push({ kind: 'notice', text: `↳ adding after the current step: ${display || text}` });
       setPrompt('');
       return rerender();
     }
-    const t = nextTarget(base, { last: c.last, auto, agentPinned, full: full.current, cfg });
+    const t = nextTarget(base, { last: c.fresh ? null : c.last, auto, agentPinned, full: full.current, cfg });
     if (retry && full.current[`${t.agent}/${t.account}`]) {
       c.entries.push({ kind: 'error', text: 'Every account is out of usage. Pick an agent or account by hand, or wait for a reset.' });
       return rerender();
@@ -651,7 +663,7 @@ export function Home({ cfg: initialCfg = loadConfig(), cwd = process.cwd(), sess
 ${note}` : ran.length ? `${text}
 
 (The previous agent was cut off on a usage limit while doing this. It had already run: ${ran.map((e) => `${e.tool} ${e.detail || ''}`.trim()).join('; ')}. Check git diff and the files before you redo any of it.)` : text;
-    if (!retry) c.entries.push({ kind: 'user', text });
+    if (!retry) c.entries.push(display && display !== text ? { kind: 'user', text, display } : { kind: 'user', text });
     const turnEntry = { kind: 'turn', agent: t.agent, text: [t.agent, t.account === 'default' ? 'main' : t.account, t.model || 'agent default', t.effort || 'default effort'].join(' · ') };
     c.entries.push(turnEntry);
     if (!same) c.session = null;
@@ -718,6 +730,7 @@ ${note}` : ran.length ? `${text}
       c.running = null;
       c.status = '';
       c.last = t;
+      delete picks[t.agent];
       // One line on what the turn did. Skipped when the turn is cut short and carries on.
       if (!limited && !c.steered && !turn.stopped) c.entries.push({ kind: 'summary', text: turnSummary(c.entries.slice(c.userAt), { secs: Math.round((Date.now() - c.startedAt) / 1000), todos: c.todos }) });
       c.todos = null;
@@ -1080,6 +1093,7 @@ ${note}` : ran.length ? `${text}
   const slashSuggestions = suggestOn ? matchSlashSuggestions(prompt, recentCmds, argChoices) : [];
   const slashSel = slashPick.prompt === prompt ? Math.min(slashPick.i, slashSuggestions.length - 1) : 0;
   useEffect(() => setSlashPick({ prompt: null, i: 0 }), [prompt]); // a new prompt starts at the most likely command
+  useEffect(() => { if (dismissed !== null && prompt !== dismissed) setDismissed(null); }, [prompt, dismissed]);
   const fileSuggestions = suggestOn && !slashSuggestions.length ? completeAtFile(prompt, cursor, cwd) : [];
   const suggestRows = slashSuggestions.length ? Math.min(SLASH_ROWS, slashSuggestions.length) + 1 : fileSuggestions.length ? Math.min(4, fileSuggestions.length) + 1 : 0;
 
@@ -1128,8 +1142,36 @@ ${note}` : ran.length ? `${text}
   scrollNow.current = effScroll;
   const scrollBy = (delta) => setScroll((v) => Math.max(0, Math.min(maxScroll, Math.min(v, maxScroll) + delta)));
 
+  const toPromptChunk = (rawText) => {
+    if (!isLargePaste(rawText)) return rawText;
+    const token = pasteToken(rawText, ++pasteSeq.current);
+    pastesRef.current.set(token, rawText);
+    return token;
+  };
+
+  const promptSelectionRange = (promptRows, norm) => {
+    const entries = [...promptRows.entries()].sort((a, b) => a[0] - b[0]);
+    if (!entries.length) return null;
+    const r1 = promptRows.get(norm.y1) || (norm.y1 < entries[0][0] ? entries[0][1] : entries[entries.length - 1][1]);
+    const r2 = promptRows.get(norm.y2) || (norm.y2 > entries[entries.length - 1][0] ? entries[entries.length - 1][1] : entries[0][1]);
+    const a = r1.line.start + (norm.y1 < entries[0][0] ? 0 : Math.max(0, Math.min(r1.line.text.length, norm.x1 - r1.x)));
+    const b = r2.line.start + (norm.y2 > entries[entries.length - 1][0] ? r2.line.text.length : Math.max(0, Math.min(r2.line.text.length, norm.x2 - r2.x + 1)));
+    return b > a ? [a, b] : null;
+  };
+
   useInput(() => {
-    const input = rawKey.current;
+    let input = rawKey.current;
+    // Buffer multi-chunk bracketed pastes until the closing ESC [ 201 ~ arrives.
+    if (pasteBufRef.current !== null || (input.startsWith('\x1b[200~') && !input.includes('\x1b[201~'))) {
+      const combined = (pasteBufRef.current ?? '') + input;
+      const endIdx = combined.indexOf('\x1b[201~');
+      if (endIdx < 0) {
+        pasteBufRef.current = combined;
+        return;
+      }
+      input = combined.slice(0, endIdx + 6);
+      pasteBufRef.current = null;
+    }
     // Any input other than a second Ctrl+C cancels "press Ctrl+C again to quit".
     const armedAt = quitArmed.current;
     quitArmed.current = 0;
@@ -1139,6 +1181,12 @@ ${note}` : ran.length ? `${text}
       // Chat selections use content rows (screen row minus scroll) so a highlight moves with the text when it scrolls.
       const toRow = (area, y, s = scrollNow.current) => (area === 'chat' ? y - s : y);
       const dragTo = (d) => setSelection({ x1: d.startX, y1: d.startY, x2: d.endX, y2: toRow(d.area, d.screenY), area: d.area, text: '' });
+      const jumpScrollbar = (sb, y) => {
+        const frac = Math.max(0, Math.min(1, (y - sb.topY) / Math.max(1, sb.height - 1)));
+        const next = Math.round((1 - frac) * sb.maxScroll);
+        scrollNow.current = next;
+        setScroll(next);
+      };
       for (const m of mouseEvents) {
         if (m.button >= 64 && m.button < 128) { // wheel, also while a button is held
           const up = (m.button & 1) === 0;
@@ -1167,6 +1215,10 @@ ${note}` : ran.length ? `${text}
 
         if (m.button === 32 && dragRef.current) {
           const d = dragRef.current;
+          if (d.area === 'scrollbar') {
+            jumpScrollbar(d, m.y);
+            continue;
+          }
           d.endX = m.x;
           d.screenY = m.y;
           d.endY = toRow(d.area, m.y);
@@ -1179,19 +1231,39 @@ ${note}` : ran.length ? `${text}
         if (m.button === 0 && !m.press && dragRef.current) {
           const d = dragRef.current;
           dragRef.current = null;
+          if (d.area === 'scrollbar') continue;
           if (d.moved && (d.startX !== d.endX || d.startY !== d.endY)) {
             const norm = normSelection({ x1: d.startX, y1: d.startY, x2: d.endX, y2: d.endY });
             const copied = selectionText(d.area === 'chat' ? screenMapRef.current.rows : screenMapRef.current.promptCopy, norm);
             if (copied) {
               copyToClipboard(copied, stdout);
-              setSelection({ ...norm, area: d.area, text: copied });
+              const range = d.area === 'prompt' ? promptSelectionRange(screenMapRef.current.promptRows, norm) : null;
+              setSelection({ ...norm, area: d.area, text: copied, range });
               flash(`✓ Copied ${copied.length} chars (Ctrl+C copies again · Esc clears)`);
             } else setSelection(null);
           } else setSelection(null);
           continue;
         }
 
+        // Ctrl+Click or Alt+Click on a chat link opens local files with the OS default app (Word, PDF viewer, etc.).
+        if (m.press && (m.button & 3) === 0 && (m.button & 24)) {
+          const row = screenMapRef.current.rows.get(toRow('chat', m.y));
+          const href = row && linkAtColumn(row, m.x - row.x);
+          if (href && openLink(href, cwd)) {
+            flash(`Opening ${path.basename(href.replace(/#.*$/, '')) || href}`);
+            continue;
+          }
+        }
+
         if (!m.press || m.button !== 0) continue;
+
+        const sb = screenMapRef.current.scrollbar;
+        if (sb && m.x >= sb.x - 1 && m.x <= sb.x + 1 && m.y >= sb.topY && m.y < sb.topY + sb.height) {
+          setSelection(null);
+          jumpScrollbar(sb, m.y);
+          dragRef.current = { area: 'scrollbar', ...sb };
+          continue;
+        }
 
         const hitChip = m.y === 1 ? spans.findIndex(([a, b]) => m.x >= a && m.x <= b) : -1;
         if (hitChip >= 0) {
@@ -1264,6 +1336,18 @@ ${note}` : ran.length ? `${text}
     }
 
     if (selection && ev.kind === 'escape') return setSelection(null);
+    if (selection?.area === 'prompt' && selection.range && focus === 'prompt') {
+      const [a, b] = selection.range;
+      if (ev.kind === 'backspace' || ev.kind === 'delete' || ev.kind === 'deleteWordBack') {
+        setSelection(null);
+        return setInput(({ text }) => ({ text: text.slice(0, a) + text.slice(b), pos: a }));
+      }
+      if (ev.kind === 'text') {
+        const ins = toPromptChunk(ev.text);
+        setSelection(null);
+        return setInput(({ text }) => ({ text: text.slice(0, a) + ins + text.slice(b), pos: a + ins.length }));
+      }
+    }
     if (selection) setSelection(null);
 
     if (focus === 'menu') {
@@ -1361,7 +1445,10 @@ ${note}` : ran.length ? `${text}
 
     // Prompt focus
     const c = conv.current;
-    if (ev.kind === 'escape' && (slashSuggestions.length || fileSuggestions.length)) return setDismissed(prompt);
+    if (ev.kind === 'escape' && (slashSuggestions.length || fileSuggestions.length)) {
+      if (slashSuggestions.length && (prompt.trim() === '/' || prompt.trim() === '\\')) return setPrompt('');
+      return setDismissed(prompt);
+    }
     if ((ev.kind === 'up' || ev.kind === 'down') && slashSuggestions.length) {
       const n = slashSuggestions.length;
       return setSlashPick({ prompt, i: (slashSel + (ev.kind === 'up' ? n - 1 : 1)) % n });
@@ -1466,14 +1553,29 @@ ${note}` : ran.length ? `${text}
       if (parsed) return flash(`${parsed.cmd} waits until the agent finishes. Type /stop to stop it.`);
       if (prompt.startsWith('/')) return flash(`Unknown command ${prompt.split(/\s/)[0]}. Start with a space to send it as chat.`);
       if (!chatOn) openChat();
-      if (prompt.trim()) send(prompt.trim());
+      if (prompt.trim()) {
+        const rawTrimmed = prompt.trim();
+        const expanded = expandPastes(rawTrimmed, pastesRef.current);
+        pastesRef.current.clear();
+        send(expanded, target, { display: expanded !== rawTrimmed ? rawTrimmed : null });
+      }
       return;
     }
 
     if (ev.kind === 'deleteWordBack') {
       return setInput(({ text, pos }) => { const b = wordBoundaryLeft(text, pos); return { text: text.slice(0, b) + text.slice(pos), pos: b }; });
     }
-    if (ev.kind === 'backspace') return setInput(({ text, pos }) => (pos > 0 ? { text: text.slice(0, pos - 1) + text.slice(pos), pos: pos - 1 } : { text, pos }));
+    if (ev.kind === 'backspace') {
+      return setInput(({ text, pos }) => {
+        if (pos <= 0) return { text, pos };
+        for (const tok of pastesRef.current.keys()) {
+          if (pos >= tok.length && text.slice(pos - tok.length, pos) === tok) {
+            return { text: text.slice(0, pos - tok.length) + text.slice(pos), pos: pos - tok.length };
+          }
+        }
+        return { text: text.slice(0, pos - 1) + text.slice(pos), pos: pos - 1 };
+      });
+    }
     if (ev.kind === 'delete') return setInput(({ text, pos }) => (pos < text.length ? { text: text.slice(0, pos) + text.slice(pos + 1), pos } : { text, pos }));
     if (ev.kind === 'chunk') {
       return setInput(({ text, pos }) => {
@@ -1482,7 +1584,8 @@ ${note}` : ran.length ? `${text}
       });
     }
     if (ev.kind === 'text') {
-      setInput(({ text, pos }) => ({ text: text.slice(0, pos) + ev.text + text.slice(pos), pos: pos + ev.text.length }));
+      const ins = toPromptChunk(ev.text);
+      setInput(({ text, pos }) => ({ text: text.slice(0, pos) + ins + text.slice(pos), pos: pos + ins.length }));
     }
   });
 
@@ -1635,7 +1738,12 @@ ${note}` : ran.length ? `${text}
       promptCopy.set(promptStartRow + i, { text: ln.text || '', x: panelX + 4, join: promptScroll + i > 0 && ln.start === wrappedPrompt.lines[promptScroll + i - 1].end });
       promptRowMap.set(promptStartRow + i, { line: ln, x: panelX + 4 });
     });
-    screenMapRef.current = { rows: rowMap, promptRows: promptRowMap, promptCopy };
+    screenMapRef.current = {
+      rows: rowMap,
+      promptRows: promptRowMap,
+      promptCopy,
+      scrollbar: hasScrollbar ? { x: panelX + panelW - 1, topY: 4 + menuBoxRows, height: chatHeight, maxScroll } : null,
+    };
 
     const selSpanFor = (screenY, rowX, len) => {
       if (normSel?.area !== 'chat') return null;
@@ -1654,7 +1762,7 @@ ${note}` : ran.length ? `${text}
           const screenY = chatTopY + i;
           const isThumb = i >= thumbTop && i < thumbTop + thumbSize;
           return h(Box, { key: i, width: panelW, justifyContent: 'space-between' },
-            h(Box, { width: panelW - (hasScrollbar ? 2 : 0) }, renderStyledLine(l, selSpanFor(screenY, panelX, (l.text || '').length))),
+            h(Box, { width: panelW - (hasScrollbar ? 2 : 0) }, renderStyledLine(l, selSpanFor(screenY, panelX, (l.text || '').length), cwd)),
             hasScrollbar ? h(Text, { color: isThumb ? AGENT_COLOR[target.agent] : undefined, dimColor: !isThumb }, isThumb ? '┃' : '│') : null);
         })),
       suggestBar,
@@ -1663,7 +1771,7 @@ ${note}` : ran.length ? `${text}
         toast || (effScroll > 0 ? `↑ ${effScroll} lines up · wheel / PgDn / End for latest  ·  ${nextLine()}` : nextLine())),
       h(Text, { dimColor: true, wrap: 'truncate' },
         focus === 'chips' || focus === 'menu' ? `${CHIP_HELP[CHIPS[chip]]} · type to filter · ←→ Enter Esc`
-          : `Enter send · Shift/Alt+Enter newline · Wheel/PgUp scroll · Drag/Ctrl+Y copy · /effort /model /help · ${busy ? '/stop stops' : 'Esc home'}`));
+          : `Enter send · Shift/Alt+Enter newline · Wheel/PgUp/Shift+↑↓ scroll · Drag/Ctrl+Y copy · /help · ${busy ? '/stop stops' : 'Esc home'}`));
   }
 
   const usageRows = AGENTS.reduce((n, a) => n + listAccounts(a, cfg).length, 0);
@@ -1680,7 +1788,7 @@ ${note}` : ran.length ? `${text}
     promptCopy.set(promptHomeStartY + i, { text: ln.text || '', x: panelX + 4, join: promptScroll + i > 0 && ln.start === wrappedPrompt.lines[promptScroll + i - 1].end });
     promptRowMap.set(promptHomeStartY + i, { line: ln, x: panelX + 4 });
   });
-  screenMapRef.current = { rows: rowMap, promptRows: promptRowMap, promptCopy };
+  screenMapRef.current = { rows: rowMap, promptRows: promptRowMap, promptCopy, scrollbar: null };
 
   const safeSel = recent.length ? Math.min(sel, recent.length - 1) : 0;
   const activeRow = focus === 'sessions' ? recent[safeSel] : null;
@@ -1736,8 +1844,8 @@ export async function runHome(props = {}) {
   let result = null;
   const pullError = pullChats();
   const tty = process.stdout.isTTY;
-  // Alt-screen + button-motion SGR mouse (wheel scroll, click dropdowns, drag-to-copy) + Kitty CSI-u & modifyOtherKeys for Shift/Alt+Enter.
-  if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1002h\x1b[?1006h\x1b[>4;1m\x1b[>1u');
+  // Alt-screen + button-motion SGR mouse (wheel scroll, click dropdowns, drag-to-copy) + bracketed paste + Kitty CSI-u & modifyOtherKeys for Shift/Alt+Enter.
+  if (tty) process.stdout.write('\x1b[?1049h\x1b[H\x1b[2J\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[>4;1m\x1b[>1u');
   const setTerminalTitle = tty ? (title) => {
     try { process.title = title || 'Hydra'; } catch {}
     process.stdout.write(terminalTitleSequence(title));
@@ -1746,7 +1854,7 @@ export async function runHome(props = {}) {
   try {
     await app.waitUntilExit();
   } finally {
-    if (tty) process.stdout.write('\x1b[<u\x1b[>4;0m\x1b[?1002l\x1b[?1006l\x1b[?1049l' + terminalTitleSequence(''));
+    if (tty) process.stdout.write('\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?1002l\x1b[?1006l\x1b[?1049l' + terminalTitleSequence(''));
   }
   if (pullError) console.error(pullError);
   let pushErr = null;
