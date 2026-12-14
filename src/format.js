@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawn, spawnSync } from 'node:child_process';
 
 export const AGENT_COLOR = { claude: '#d97757', codex: '#10a37f', agy: '#4285f4' };
 // Tool lines: [name, detail] shades of each provider colour, light enough to read on a dark background.
@@ -123,6 +124,7 @@ export function decodeKey(input = '', key = {}) {
   const nav = /^\[(?:1;(\d+))?([ABCDHF])$/.exec(s);
   if (nav) {
     const mod = Math.max(0, Number(nav[1] || 1) - 1);
+    const shift = Boolean(mod & 1) || key.shift;
     const ctrl = Boolean(mod & 4) || key.ctrl;
     const alt = Boolean(mod & 2) || key.meta;
     const dir = nav[2];
@@ -130,8 +132,8 @@ export function decodeKey(input = '', key = {}) {
     if (dir === 'F') return { kind: ctrl ? 'docEnd' : 'end' };
     if (dir === 'D') return { kind: ctrl || alt ? 'wordLeft' : 'left' };
     if (dir === 'C') return { kind: ctrl || alt ? 'wordRight' : 'right' };
-    if (dir === 'A') return { kind: alt ? 'scrollUp' : 'up' };
-    if (dir === 'B') return { kind: alt ? 'scrollDown' : 'down' };
+    if (dir === 'A') return { kind: alt || ctrl || shift ? 'scrollUp' : 'up' };
+    if (dir === 'B') return { kind: alt || ctrl || shift ? 'scrollDown' : 'down' };
   }
   if (s === '[3~' || key.raw === '\x1b[3~') return { kind: 'delete' };
   if (/^\[(?:1|7)~$/.test(s) || key.raw === '\x1b[H' || key.raw === '\x1bOH' || key.raw === '\x1b[1~') return { kind: 'home' };
@@ -142,8 +144,8 @@ export function decodeKey(input = '', key = {}) {
   if (key.return) return { kind: 'return' };
   if (key.pageUp) return { kind: 'pageUp' };
   if (key.pageDown) return { kind: 'pageDown' };
-  if (key.upArrow) return { kind: key.meta ? 'scrollUp' : 'up' };
-  if (key.downArrow) return { kind: key.meta ? 'scrollDown' : 'down' };
+  if (key.upArrow) return { kind: key.meta || key.ctrl || key.shift ? 'scrollUp' : 'up' };
+  if (key.downArrow) return { kind: key.meta || key.ctrl || key.shift ? 'scrollDown' : 'down' };
   if (key.leftArrow) return { kind: key.ctrl || key.meta ? 'wordLeft' : 'left' };
   if (key.rightArrow) return { kind: key.ctrl || key.meta ? 'wordRight' : 'right' };
   // In Ink 5, \x7f sets key.delete = true; forward delete (\x1b[3~) was handled above.
@@ -195,7 +197,8 @@ export function decodeRaw(chunk = '') {
   // Bracketed paste: unwrap markers and pass through as plain text.
   if (raw.startsWith('\x1b[200~')) {
     const body = raw.replace(/^\x1b\[200~/, '').replace(/\x1b\[201~$/, '');
-    return decodeKey(body, { raw: body });
+    const ev = decodeKey(body, { raw: body });
+    return ev.kind === 'text' ? { ...ev, pasted: true } : ev;
   }
   return decodeKey(raw, { raw });
 }
@@ -330,7 +333,7 @@ export function parseInline(raw = '', baseStyle = {}) {
     if (m[1]) runs.push({ text: m[1].slice(1, -1), ...baseStyle, color: baseStyle.color || 'cyan' });
     else if (m[2] || m[3]) runs.push({ text: (m[2] || m[3]).slice(2, -2), ...baseStyle, bold: true });
     else if (m[4]) runs.push({ text: m[4].slice(1, -1), ...baseStyle, italic: true });
-    else if (m[5]) runs.push({ text: m[6], ...baseStyle, color: baseStyle.color || '#60a5fa', underline: true });
+    else if (m[5]) runs.push({ text: m[6], href: m[7], ...baseStyle, color: baseStyle.color || '#60a5fa', underline: true });
     else runs.push({ text: latexToText(m[8] ?? m[9] ?? m[10]), ...baseStyle, color: baseStyle.color || MATH_COLOR });
     last = m.index + m[0].length;
   }
@@ -709,4 +712,84 @@ export function completeAtFile(text, cursor, cwd) {
   } catch {
     return [];
   }
+}
+
+// Normalizes a Markdown link target (URL or local path) into a clickable URI and OS path.
+export function resolveLink(href, cwd = process.cwd()) {
+  const raw = String(href || '').trim();
+  if (!raw) return { url: '', localPath: null };
+  if (/^https?:\/\//i.test(raw)) return { url: raw, localPath: null };
+  if (/^file:\/\//i.test(raw)) {
+    const clean = raw.replace(/#.*$/, '');
+    try {
+      return { url: raw, localPath: fileURLToPath(clean) };
+    } catch {
+      return { url: raw, localPath: null };
+    }
+  }
+  const stripped = raw.replace(/#.*$/, '').replace(/:\d+(?::\d+)?$/, '');
+  const unslashed = process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(stripped) ? stripped.slice(1) : stripped;
+  const resolved = path.resolve(cwd, unslashed);
+  try {
+    return { url: pathToFileURL(resolved).href, localPath: resolved };
+  } catch {
+    return { url: raw, localPath: resolved };
+  }
+}
+
+// Opens a URL or local file (.docx, .pdf, etc.) with the OS default application.
+export function openLink(href, cwd = process.cwd()) {
+  const { url, localPath } = resolveLink(href, cwd);
+  const target = localPath || url;
+  if (!target) return false;
+  try {
+    if (process.platform === 'win32') {
+      spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', `Start-Process '${target.replace(/'/g, "''")}'`], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } else if (process.platform === 'darwin') {
+      spawn('open', [target], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      spawn('xdg-open', [target], { detached: true, stdio: 'ignore' }).unref();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Returns the link href (or bare URL / file path) under 0-based `col` of a rendered chat line.
+export function linkAtColumn(line, col) {
+  if (!line || col < 0) return null;
+  let pos = 0;
+  for (const r of line.runs || []) {
+    const end = pos + (r.text || '').length;
+    if (col >= pos && col < end && r.href) return r.href;
+    pos = end;
+  }
+  const text = line.text || '';
+  for (const m of text.matchAll(/(?:https?:\/\/|file:\/\/\/?)[^\s)>'"]+|[A-Za-z]:\\[^\s)>'"]+/g)) {
+    if (col >= m.index && col < m.index + m[0].length) return m[0];
+  }
+  return null;
+}
+
+export const PASTE_LINE_THRESHOLD = 5;
+export const PASTE_CHAR_THRESHOLD = 300;
+
+export function isLargePaste(text) {
+  const s = String(text || '');
+  return s.split('\n').length >= PASTE_LINE_THRESHOLD || s.length >= PASTE_CHAR_THRESHOLD;
+}
+
+export function pasteToken(text, id) {
+  const lines = String(text || '').split('\n').length;
+  return lines > 1 ? `[Pasted #${id}: ${lines} lines]` : `[Pasted #${id}: ${text.length} chars]`;
+}
+
+export function expandPastes(text, pastes) {
+  if (!pastes?.size) return text;
+  let out = text;
+  for (const [token, body] of pastes) {
+    if (out.includes(token)) out = out.replaceAll(token, body);
+  }
+  return out;
 }

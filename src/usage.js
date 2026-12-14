@@ -10,14 +10,22 @@ import { accountRoots } from './adapters.js';
 const usageFile = (agent, account, hydraHome) => path.join(hydraHome, 'usage', `${agent}-${account}.json`);
 
 export function recordClaudeUsage(account, rateLimits, { hydraHome = getHydraHome() } = {}) {
-  const windows = [];
+  const file = usageFile('claude', account, hydraHome);
+  const existing = new Map();
+  try {
+    for (const w of JSON.parse(fs.readFileSync(file, 'utf8')).windows || []) existing.set(w.label, w);
+  } catch {}
+  let changed = false;
   for (const [key, label] of [['five_hour', '5h'], ['seven_day', '7d']]) {
     const w = rateLimits?.[key];
-    if (w) windows.push({ label, usedPct: w.used_percentage ?? 0, resetsAt: w.resets_at ?? 0 });
+    if (w) {
+      existing.set(label, { label, usedPct: w.used_percentage ?? 0, resetsAt: w.resets_at ?? 0 });
+      changed = true;
+    }
   }
-  if (!windows.length) return;
-  fs.mkdirSync(path.dirname(usageFile('claude', account, hydraHome)), { recursive: true });
-  fs.writeFileSync(usageFile('claude', account, hydraHome), JSON.stringify({ windows, updatedAt: Date.now() }));
+  if (!changed) return;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ windows: [...existing.values()], updatedAt: Date.now() }));
 }
 
 const windowLabel = (min) => ({ 300: '5h', 10080: '7d', 43200: '30d' })[min] || `${Math.round(min / 60)}h`;
@@ -126,9 +134,27 @@ export function effectiveLoad(u, ceiling = 90, now = Date.now() / 1000) {
   return soon && soon.fullAt - now < 1800 ? Math.max(loadOf(u, now), ceiling) : loadOf(u, now);
 }
 
-export function pickAccount(agent, { cfg = loadConfig(), ceiling = 90, usageOf = (a) => readUsage(agent, a, { cfg }) } = {}) {
-  const ranked = listAccounts(agent, cfg)
-    .map((account) => ({ account, load: effectiveLoad(usageOf(account), ceiling) }))
-    .sort((a, b) => a.load - b.load);
-  return (ranked.find((r) => r.load < ceiling) || ranked[0]).account;
+// Weekly quota urgency (% per remaining hour) for an active 7d window. Higher = more quota about to expire unused.
+export function weeklyUrgency(usage, nowSec = Date.now() / 1000) {
+  const w = (usage?.windows || []).find((x) => x.label === '7d' && x.resetsAt && x.resetsAt > nowSec);
+  if (!w) return 0;
+  const remaining = Math.max(0, 100 - (w.usedPct ?? 0));
+  const hoursLeft = Math.max(0.5, (w.resetsAt - nowSec) / 3600);
+  return remaining / hoursLeft;
+}
+
+// Ranks accounts to maximize total usage: skips full/soon-full accounts, then prefers the account with the most
+// expiring weekly quota (remaining 7d % / hours until reset), falling back to lowest load.
+export function rankAccounts(accounts, usageOf, { ceiling = 90, now = Date.now() / 1000 } = {}) {
+  return accounts
+    .map((account) => {
+      const usage = usageOf(account);
+      const load = effectiveLoad(usage, ceiling, now);
+      return { account, load, full: load >= ceiling, urgency: weeklyUrgency(usage, now) };
+    })
+    .sort((a, b) => Number(a.full) - Number(b.full) || (!a.full && b.urgency !== a.urgency ? b.urgency - a.urgency : a.load - b.load));
+}
+
+export function pickAccount(agent, { cfg = loadConfig(), ceiling = 90, usageOf = (a) => readUsage(agent, a, { cfg }), now = Date.now() / 1000 } = {}) {
+  return rankAccounts(listAccounts(agent, cfg), usageOf, { ceiling, now })[0].account;
 }
