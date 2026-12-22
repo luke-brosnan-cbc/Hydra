@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/luke-brosnan-cbc/Hydra/releases/latest">
-    <img src="https://img.shields.io/badge/version-0.1.6-2dd4bf?style=flat-square" alt="Version 0.1.6" />
+    <img src="https://img.shields.io/badge/version-0.1.7-2dd4bf?style=flat-square" alt="Version 0.1.7" />
   </a>
   <img src="https://img.shields.io/badge/node-%3E%3D20-38bdf8?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 20+" />
   <img src="https://img.shields.io/badge/Claude_Code-d97757?style=flat-square" alt="Claude Code" />
@@ -88,7 +88,7 @@ Four pickers sit in the top right: `agent`, `account`, `model`, and `effort`.
 - Click any picker to open it, or press `Tab` to focus pickers.
 - While a picker is open, press `←` or `→` to move to the adjacent picker. Type to filter long model lists, press `Enter` to select, or press `Esc` to return to the prompt.
 - `main` uses your normal login. `auto` selects the account with the most usage left and avoids accounts forecast to fill within 30 minutes.
-- Run `/default` to save the active agent, model, and effort as your defaults, or `/default reset` to restore built-in defaults (`opus`, `gpt-6.2-sol`, `gemini-4-neon-medium` at `medium` effort).
+- Run `/default` to save the active agent, model, and effort as your defaults, or `/default reset` to restore built-in defaults (`claude-opus-5-6`, `gpt-6.2-sol`, `gemini-4-neon-medium` at `medium` effort).
 - Run `/models` or `hydra models --refresh` to pull live model catalogs from installed CLIs.
 
 ### Smart `/resume` and cross-machine sync

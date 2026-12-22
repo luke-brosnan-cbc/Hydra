@@ -1140,7 +1140,31 @@ ${note}` : ran.length ? `${text}
   const effScroll = Math.min(scroll, maxScroll);
   const scrollNow = useRef(0);
   scrollNow.current = effScroll;
-  const scrollBy = (delta) => setScroll((v) => Math.max(0, Math.min(maxScroll, Math.min(v, maxScroll) + delta)));
+  // Dragging a highlight past the chat's top or bottom edge keeps scrolling while the button is held, like Word (#44).
+  const edgeTimer = useRef(null);
+  const stopEdgeScroll = () => { clearInterval(edgeTimer.current); edgeTimer.current = null; };
+  useEffect(() => stopEdgeScroll, []);
+  const edgeDir = () => {
+    const d = dragRef.current;
+    const sb = screenMapRef.current.scrollbar;
+    if (d?.area !== 'chat' || !d.moved || !sb) return 0;
+    return d.screenY < sb.topY ? 1 : d.screenY >= sb.topY + sb.height ? -1 : 0;
+  };
+  const startEdgeScroll = () => {
+    if (edgeTimer.current || !edgeDir()) return;
+    edgeTimer.current = setInterval(() => {
+      const dir = edgeDir();
+      const max = screenMapRef.current.scrollbar?.maxScroll ?? 0;
+      const next = Math.max(0, Math.min(max, scrollNow.current + dir));
+      if (!dir || next === scrollNow.current) return stopEdgeScroll();
+      scrollNow.current = next;
+      setScroll(next);
+      const d = dragRef.current;
+      d.endY = d.screenY - next;
+      setSelection({ x1: d.startX, y1: d.startY, x2: d.endX, y2: d.endY, area: 'chat', text: '' });
+    }, 50);
+  };
+  const scrollBy =(delta) => setScroll((v) => Math.max(0, Math.min(maxScroll, Math.min(v, maxScroll) + delta)));
 
   const toPromptChunk = (rawText) => {
     if (!isLargePaste(rawText)) return rawText;
@@ -1225,6 +1249,7 @@ ${note}` : ran.length ? `${text}
           // Terminals send motion during a plain click, often on the same cell. Only a real move starts a highlight.
           d.moved ||= d.endY !== d.startY || Math.abs(d.endX - d.startX) >= 2;
           if (d.moved) dragTo(d);
+          startEdgeScroll();
           continue;
         }
 
