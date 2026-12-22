@@ -15,6 +15,7 @@ export const MODEL_LABELS = {
     'sonnet[1m]': 'Claude Sonnet · 1M context',
     haiku: 'Claude Haiku (lightweight)',
     fable: 'Claude Fable',
+    'claude-opus-5-6': 'Claude Opus 5.6',
     'claude-opus-5-5': 'Claude Opus 5.5',
     'claude-sonnet-5-5': 'Claude Sonnet 5.5',
     'claude-haiku-4-5': 'Claude Haiku 4.5',
@@ -40,6 +41,10 @@ export const MODEL_LABELS = {
     'gemini-4-carbon-high': 'Gemini 4 Carbon (High)',
     'gemini-4-carbon-medium': 'Gemini 4 Carbon (Medium)',
     'gemini-4-carbon-low': 'Gemini 4 Carbon (Low)',
+    'gemini-helium-high': 'Gemini Helium (High)',
+    'gemini-helium-xhigh': 'Gemini Helium (XHigh)',
+    'gemini-helium-medium': 'Gemini Helium (Medium)',
+    'gemini-helium-low': 'Gemini Helium (Low)',
     'gemini-4-hydrogen-high': 'Gemini 4 Hydrogen (High)',
     'gemini-4-hydrogen-xhigh': 'Gemini 4 Hydrogen (XHigh)',
     'gemini-4-hydrogen-medium': 'Gemini 4 Hydrogen (Medium)',
@@ -64,14 +69,14 @@ const DEFAULT_CONFIG = {
     claude: {
       model: 'opus',
       effort: 'medium',
-      models: ['opus', 'opus[1m]', 'sonnet', 'sonnet[1m]', 'haiku', 'fable', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-4-5'],
+      models: ['opus', 'opus[1m]', 'sonnet', 'sonnet[1m]', 'haiku', 'fable', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-4-5'],
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     },
     codex: {
       model: 'gpt-6.2-sol',
       effort: 'medium',
       models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
-      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
     },
     agy: {
       model: 'gemini-4-neon-medium',
@@ -79,6 +84,7 @@ const DEFAULT_CONFIG = {
       models: [
         'gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-neon-medium', 'gemini-4-neon-low',
         'gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low',
+        'gemini-helium-high', 'gemini-helium-xhigh', 'gemini-helium-medium', 'gemini-helium-low',
         'gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low',
         'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-argon',
         'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low',

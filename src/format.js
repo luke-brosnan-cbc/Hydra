@@ -160,17 +160,22 @@ export function decodeKey(input = '', key = {}) {
 
   if (input && !key.ctrl && !key.meta) {
     if (input.includes('\x7f') || input.includes('\b')) return { kind: 'chunk', raw: input };
-    const clean = input.replace(/\r\n?/g, '\n').replace(/\t/g, '  ').replace(/[\x00-\x09\x0b-\x1f\x7f]/g, '');
+    const clean = input.replace(ESC_SEQ, '').replace(/\r\n?/g, '\n').replace(/\t/g, '  ').replace(/[\x00-\x09\x0b-\x1f\x7f]/g, '');
     if (clean) return { kind: 'text', text: clean };
   }
   return { kind: 'noop' };
 }
+
+const ESC_SEQ = /\x1b(?:\[[\d;<>?]*[A-Za-z~^$u]|O[A-Za-z])/g;
 
 // Decodes raw stdin bytes directly without Ink's useInput parser (which crashes on Kitty CSI-u and some nav/Insert keys).
 export function decodeRaw(chunk = '') {
   const raw = String(chunk ?? '');
   if (!raw) return { kind: 'noop' };
   if (raw === '\x1b') return { kind: 'escape' };
+  // A held key can batch several escape sequences into one chunk (#43): act on the first, never type them.
+  const seqs = raw.match(ESC_SEQ);
+  if (seqs?.length > 1 && seqs.join('') === raw) return decodeRaw(seqs[0]);
   if (raw === '\r') return { kind: 'return' };
   if (raw === '\n' || raw === '\x1b\r' || raw === '\x1b\n') return { kind: 'newline' };
   if (raw === '\t') return { kind: 'tab', shift: false };
