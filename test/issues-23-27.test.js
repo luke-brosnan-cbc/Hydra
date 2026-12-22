@@ -17,7 +17,7 @@ test('#27 each agent defaults to its best everyday model at medium effort, also 
   const home = mkTmp();
   fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ agents: { claude: { model: null, effort: null } } }));
   const cfg = loadConfig(home);
-  assert.deepEqual([cfg.agents.claude.model, cfg.agents.claude.effort], ['opus', 'medium']);
+  assert.deepEqual([cfg.agents.claude.model, cfg.agents.claude.effort], ['claude-opus-5-6', 'medium']);
   assert.deepEqual([cfg.agents.codex.model, cfg.agents.codex.effort], ['gpt-6.2-sol', 'medium']);
   assert.deepEqual([cfg.agents.agy.model, cfg.agents.agy.effort], ['gemini-4-neon-medium', 'medium']);
 });

@@ -67,7 +67,7 @@ const DEFAULT_CONFIG = {
   defaults: { agent: 'claude', account: 'auto' },
   agents: {
     claude: {
-      model: 'opus',
+      model: 'claude-opus-5-6',
       effort: 'medium',
       models: ['opus', 'opus[1m]', 'sonnet', 'sonnet[1m]', 'haiku', 'fable', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-4-5'],
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -96,7 +96,7 @@ const DEFAULT_CONFIG = {
   // Match is a case-insensitive regex tested against the prompt; higher priority wins when multiple match.
   routes: [
     { name: 'writing', match: '\\b(email|letter|draft|proofread|rewrite|reply to|blog|post|summari[sz]e)\\b', agent: 'claude', model: 'sonnet', effort: 'low', priority: 1 },
-    { name: 'code', match: '\\b(fix|bug|error|test|refactor|implement|debug|build|architect|optimi[sz]e)\\b', agent: 'claude', model: 'opus', effort: 'medium', priority: 2 },
+    { name: 'code', match: '\\b(fix|bug|error|test|refactor|implement|debug|build|architect|optimi[sz]e)\\b', agent: 'claude', model: 'claude-opus-5-6', effort: 'medium', priority: 2 },
   ],
   profiles: { claude: {}, codex: {}, agy: {} },
   projects: {},
